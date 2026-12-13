@@ -112,11 +112,48 @@ pub(crate) struct FrameLayout {
     /// The editor's content area: tables span its width, while their cells'
     /// text bounds only cover the text.
     pub(crate) content: Option<Bounds<Pixels>>,
+    /// Line height of a body paragraph, for placing clicks below the last block.
+    pub(crate) line_height: Pixels,
+    /// Vertical gap between top-level paragraphs.
+    pub(crate) paragraph_gap: Pixels,
 }
 
 impl FrameLayout {
     pub(crate) fn leaf(&self, block: BlockId) -> Option<&LeafGeom> {
         self.index.get(&block).map(|ix| &self.leaves[*ix])
+    }
+
+    /// How many empty paragraphs would have to be appended after the last block
+    /// so that a click at `y` lands on the newly added last paragraph.
+    /// Returns `0` when `y` falls on or above the existing content.
+    pub(crate) fn rows_below(&self, y: Pixels) -> usize {
+        let bottom = self
+            .content
+            .filter(|b| b.size.height > px(0.))
+            .map(|b| b.bottom())
+            .or_else(|| self.leaves.last().map(|l| l.bounds().bottom()));
+        let Some(bottom) = bottom else {
+            return 0;
+        };
+        let line_h = if self.line_height > px(0.) {
+            self.line_height
+        } else {
+            self.leaves
+                .last()
+                .map(|l| l.line_height())
+                .unwrap_or(px(0.))
+        };
+        let gap = self.paragraph_gap.max(px(0.));
+        let pitch = line_h + gap;
+        if pitch <= px(0.) {
+            return 0;
+        }
+        let threshold = bottom + gap * 0.5;
+        if y <= threshold {
+            return 0;
+        }
+        let extra = (f32::from(y - threshold) / f32::from(pitch)).floor().max(0.) as usize;
+        (extra + 1).min(64)
     }
 
     pub(crate) fn caret_bounds(&self, pos: BlockPosition, width: Pixels) -> Option<Bounds<Pixels>> {

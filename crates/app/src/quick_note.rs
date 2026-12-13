@@ -6,7 +6,9 @@
 //! reaches through [`request`].
 
 use crate::state::{get_theme, AppState};
-use crate::ui::{app_logo, ink, note_editor, primary_pill, INK_MUTED, INK_PRIMARY, INK_SECONDARY};
+use crate::ui::{
+    app_logo, ink, note_editor_min_h, primary_pill, INK_MUTED, INK_PRIMARY, INK_SECONDARY,
+};
 use crate::win;
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::animation::cubic_bezier;
@@ -130,7 +132,8 @@ impl QuickNote {
             // come to `crate::paste`, which also takes pictures.
             let mut state = BlockEditorState::new(window, cx)
                 .with_submit_policy(SubmitPolicy::Enter)
-                .with_clipboard_policy(ClipboardPolicy::Host);
+                .with_clipboard_policy(ClipboardPolicy::Host)
+                .with_click_below_adds_lines(true);
             state.set_scroll_handle(scroll.clone());
             state.set_editor_style(
                 BlockEditorStyle::default()
@@ -278,8 +281,14 @@ impl Render for QuickNote {
         // Quick notes start on crisp pure-white paper to match default notes.
         let paper = get_theme("White").paper_bg;
         let reduce_motion = cx.reduce_motion();
-        let composing = self.editor.read(cx).is_composing();
-        let show_hint = self.blank && !composing;
+        let (composing, single_line) = {
+            let editor = self.editor.read(cx);
+            (
+                editor.is_composing(),
+                editor.model().document().leaves().nth(1).is_none(),
+            )
+        };
+        let show_hint = self.blank && !composing && single_line;
 
         let header = h_flex()
             .id("quick-header")
@@ -334,13 +343,16 @@ impl Render for QuickNote {
                 ),
             );
 
+        // Fill the 176px body viewport (260 - 38 header - 44 footer - 2 border,
+        // minus 6px vertical wrapper padding) so clicking any blank row lands
+        // directly in the editor without making an empty note scrollable.
         let body_inner = div()
             .relative()
             .w_full()
             .px(px(8.))
             .pt(px(2.))
             .pb(px(4.))
-            .child(note_editor(&self.editor, 6, cx))
+            .child(note_editor_min_h(&self.editor, px(170.), cx))
             // Painted over the empty editor, where its first line
             // will be; it takes no clicks.
             .when(show_hint, |el| {
@@ -465,5 +477,136 @@ impl Render for QuickNote {
             .child(header)
             .child(body)
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn open_quick_note(
+        cx: &mut TestAppContext,
+    ) -> (Entity<QuickNote>, Entity<BlockEditorState>, VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            markdown_editor::init(cx);
+        });
+        let win = cx.open_window(size(QUICK_W, QUICK_H), |window, cx| {
+            let handle = window.window_handle();
+            QuickNote::new(WeakEntity::new_invalid(), handle, false, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        let view = win.entity(&vcx).unwrap();
+        let editor = view.read_with(&vcx, |v, _| v.editor.clone());
+        view.update_in(&mut vcx, |v, window, cx| v.focus_editor(window, cx));
+        vcx.executor().advance_clock(Duration::from_millis(250));
+        draw(&mut vcx);
+        (view, editor, vcx)
+    }
+
+    fn leaf_ids(editor: &Entity<BlockEditorState>, cx: &VisualTestContext) -> Vec<markdown_editor::BlockId> {
+        editor.read_with(cx, |e, _| e.model().document().leaves().map(|l| l.id()).collect())
+    }
+
+    #[test]
+    fn clicking_below_title_line_in_quick_note_creates_and_focuses_clicked_row() {
+        let mut cx = TestAppContext::single();
+        let (view, editor, mut vcx) = open_quick_note(&mut cx);
+
+        let scroll = view.read_with(&vcx, |v, _| v.scroll.clone());
+        assert_eq!(scroll.max_offset().y, px(0.), "empty quick note must not scroll");
+
+        // Type only the title line (row 1).
+        vcx.simulate_input("标题行");
+        draw(&mut vcx);
+        assert_eq!(leaf_ids(&editor, &vcx).len(), 1);
+
+        let vb = scroll.bounds();
+        // Clicking on row 1 itself does not add new lines.
+        vcx.simulate_click(point(vb.left() + px(30.), vb.top() + px(18.)), Modifiers::default());
+        draw(&mut vcx);
+        assert_eq!(leaf_ids(&editor, &vcx).len(), 1);
+
+        // Clicking on row 3 (two rows below row 1: row 1 is ~10..34, row 2 ~46..70, row 3 ~82..106)
+        // creates rows 2 and 3 and puts the caret on row 3.
+        vcx.simulate_click(point(vb.left() + px(30.), vb.top() + px(92.)), Modifiers::default());
+        draw(&mut vcx);
+        let leaves = leaf_ids(&editor, &vcx);
+        assert_eq!(leaves.len(), 3, "clicking row 3 should append 2 empty rows");
+        assert_eq!(editor.read_with(&vcx, |e, _| e.model().caret().map(|c| c.block)), Some(leaves[2]));
+
+        // Typing lands on row 3.
+        vcx.simulate_input("第三行内容");
+        draw(&mut vcx);
+        assert_eq!(editor.read_with(&vcx, |e, _| e.source()), "标题行\n\n\n\n第三行内容");
+
+        // Clicking back on row 2 moves to existing row 2 without adding lines.
+        vcx.simulate_click(point(vb.left() + px(30.), vb.top() + px(56.)), Modifiers::default());
+        draw(&mut vcx);
+        assert_eq!(leaf_ids(&editor, &vcx).len(), 3);
+        assert_eq!(editor.read_with(&vcx, |e, _| e.model().caret().map(|c| c.block)), Some(leaves[1]));
+        vcx.simulate_input("第二行");
+        draw(&mut vcx);
+        assert_eq!(
+            editor.read_with(&vcx, |e, _| e.source()),
+            "标题行\n\n第二行\n\n第三行内容"
+        );
+
+        // Clicking near the very bottom of the body creates further rows and moves there.
+        vcx.simulate_click(point(vb.left() + px(30.), vb.bottom() - px(8.)), Modifiers::default());
+        draw(&mut vcx);
+        let more_leaves = leaf_ids(&editor, &vcx);
+        assert!(more_leaves.len() >= 5, "bottom click should reach lower rows: {}", more_leaves.len());
+        assert_eq!(
+            editor.read_with(&vcx, |e, _| e.model().caret().map(|c| c.block)),
+            more_leaves.last().copied()
+        );
+    }
+
+    #[test]
+    fn clicking_below_on_blank_quick_note_stays_blank_and_undoes_cleanly() {
+        let mut cx = TestAppContext::single();
+        let (view, editor, mut vcx) = open_quick_note(&mut cx);
+        let vb = view.read_with(&vcx, |v, _| v.scroll.bounds());
+
+        // Click row 3 on a blank note.
+        vcx.simulate_click(point(vb.left() + px(30.), vb.top() + px(92.)), Modifiers::default());
+        draw(&mut vcx);
+        assert_eq!(leaf_ids(&editor, &vcx).len(), 3);
+        // Still blank until the user types something (won't save an empty note).
+        assert!(view.read_with(&vcx, |v, _| v.blank));
+
+        // Undo removes all appended rows in one step.
+        editor.update(&mut vcx, |e, cx| {
+            e.undo(cx);
+        });
+        draw(&mut vcx);
+        assert_eq!(leaf_ids(&editor, &vcx).len(), 1);
+    }
+
+    #[test]
+    fn shift_click_below_extends_selection_without_adding_lines() {
+        let mut cx = TestAppContext::single();
+        let (view, editor, mut vcx) = open_quick_note(&mut cx);
+        let vb = view.read_with(&vcx, |v, _| v.scroll.bounds());
+
+        vcx.simulate_input("hello");
+        vcx.simulate_keystrokes("home");
+        draw(&mut vcx);
+
+        vcx.simulate_click(
+            point(vb.left() + px(30.), vb.top() + px(120.)),
+            Modifiers::shift(),
+        );
+        draw(&mut vcx);
+        assert_eq!(leaf_ids(&editor, &vcx).len(), 1, "Shift+click must not append lines");
     }
 }

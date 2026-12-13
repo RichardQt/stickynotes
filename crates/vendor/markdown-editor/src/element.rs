@@ -15,7 +15,8 @@ use gpui::{
     AnyElement, App, Bounds, CursorStyle, DefiniteLength, DispatchPhase, Edges, Element, ElementId,
     ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Refineable, RenderOnce, Role, StatefulInteractiveElement,
+    MouseUpEvent, ParentElement, Pixels, Refineable, Rems, RenderOnce, Role,
+    StatefulInteractiveElement,
     Style, StyleRefinement, Styled, TextStyle, Window, canvas, div, fill, point, px, size,
 };
 
@@ -419,6 +420,7 @@ impl RenderOnce for BlockEditor {
                 content_bounds,
                 padding: root_style.padding,
                 typography,
+                paragraph_gap: text_style.paragraph_gap(),
                 caret_was_visible,
                 backgrounds: Some(backgrounds),
                 snapshot,
@@ -438,6 +440,7 @@ struct EditorRoot {
     content_bounds: Rc<Cell<Bounds<Pixels>>>,
     padding: Edges<DefiniteLength>,
     typography: TextStyle,
+    paragraph_gap: Rems,
     caret_was_visible: bool,
 }
 
@@ -539,6 +542,8 @@ impl Element for EditorRoot {
                 &self.snapshot.tables,
             );
             frame.content = Some(self.content_bounds.get());
+            frame.line_height = self.typography.line_height_in_pixels(window.rem_size());
+            frame.paragraph_gap = self.paragraph_gap.to_pixels(window.rem_size());
             {
                 let state = self.state.read(cx);
                 let doc = &state.model.doc;
@@ -807,7 +812,12 @@ impl Element for EditorRoot {
                 if !event.modifiers.shift {
                     state.arm_block_drag(event.position);
                 }
-                state.mouse_at(event.position, event.modifiers.shift, cx);
+                state.mouse_at_click(
+                    event.position,
+                    event.modifiers.shift,
+                    event.click_count,
+                    cx,
+                );
                 if !event.modifiers.shift && event.click_count >= 2 {
                     state.select_unit(event.click_count >= 3, cx);
                 }

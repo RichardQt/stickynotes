@@ -54,13 +54,23 @@ const EDITOR_ROW_H: f32 = 1.5;
 /// the window (a pasted screenshot, a long text) jumped back to the top.
 pub(crate) fn note_editor(editor: &Entity<BlockEditorState>, min_rows: usize, cx: &App) -> Div {
     let min_h = rems(min_rows as f32 * EDITOR_ROW_H + EDITOR_TEXT_INSET_Y.0 * 2.);
+    note_editor_min_h(editor, min_h, cx)
+}
+
+/// Same as [`note_editor`], with an explicit minimum height so a fixed-height
+/// viewport's entire blank area belongs to the editor's hitbox.
+pub(crate) fn note_editor_min_h(
+    editor: &Entity<BlockEditorState>,
+    min_h: impl Into<Length>,
+    cx: &App,
+) -> Div {
     div()
         .w_full()
         .min_w_0()
         .text_color(cx.theme().foreground)
         .child(
             markdown_editor::BlockEditor::new(editor)
-                .min_h(min_h)
+                .min_h(min_h.into())
                 .px(EDITOR_TEXT_INSET)
                 .py(EDITOR_TEXT_INSET_Y),
         )

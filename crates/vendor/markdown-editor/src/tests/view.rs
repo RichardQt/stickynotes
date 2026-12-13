@@ -4746,3 +4746,39 @@ fn closing_first_rules_leave_literal_punctuation(cx: &mut TestAppContext) {
     assert_eq!(source(&editor, cx), "`a *b*`", "inside inline code");
 }
 
+#[gpui::test]
+fn click_below_only_appends_lines_when_opted_in(cx: &mut TestAppContext) {
+    struct TallRoot(Entity<BlockEditorState>);
+    impl Render for TallRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(400.))
+                .h(px(300.))
+                .child(BlockEditor::new(&self.0).min_h(px(260.)))
+        }
+    }
+
+    cx.update(crate::init_for_tests);
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        TallRoot(cx.new(|cx| BlockEditorState::new(window, cx).with_source("first")))
+    });
+    let editor = root.read_with(cx, |root, _| root.0.clone());
+    draw(cx);
+
+    let below = gpui::point(px(20.), px(120.));
+    // Default (main panel): clicking below stays on the last existing line.
+    cx.simulate_click(below, Modifiers::default());
+    draw(cx);
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.model().document().leaves().count()),
+        1
+    );
+
+    // Opt-in (quick note): clicking below creates lines down to the clicked row.
+    editor.update(cx, |e, _| e.set_click_below_adds_lines(true));
+    cx.simulate_click(below, Modifiers::default());
+    draw(cx);
+    let count = editor.read_with(cx, |e, _| e.model().document().leaves().count());
+    assert!(count >= 3, "expected appended rows below click, got {count}");
+}
+

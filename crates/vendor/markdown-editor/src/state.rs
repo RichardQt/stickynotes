@@ -446,6 +446,7 @@ pub struct BlockEditorState {
     image_policy: super::ImagePolicy,
     submit_policy: SubmitPolicy,
     clipboard_policy: ClipboardPolicy,
+    click_below_adds_lines: bool,
     paste_sequence: u64,
     pending_paste: Option<u64>,
     input_rules: Vec<super::input_rule::InputRule>,
@@ -517,6 +518,7 @@ impl BlockEditorState {
             image_policy: super::ImagePolicy::default(),
             submit_policy: SubmitPolicy::default(),
             clipboard_policy: ClipboardPolicy::default(),
+            click_below_adds_lines: false,
             paste_sequence: 0,
             pending_paste: None,
             input_rules: super::input_rule::InputRule::markdown_defaults(),
@@ -556,6 +558,15 @@ impl BlockEditorState {
     }
     pub fn set_clipboard_policy(&mut self, policy: ClipboardPolicy) {
         self.clipboard_policy = policy;
+    }
+    /// Clicking in the blank area below the last block appends empty
+    /// paragraphs down to the clicked row and places the caret there.
+    pub fn with_click_below_adds_lines(mut self, enabled: bool) -> Self {
+        self.click_below_adds_lines = enabled;
+        self
+    }
+    pub fn set_click_below_adds_lines(&mut self, enabled: bool) {
+        self.click_below_adds_lines = enabled;
     }
     /// The retained scroll owner; content-sized wrappers share this handle.
     pub fn scroll_handle(&self) -> Option<gpui::ScrollHandle> {
@@ -1870,6 +1881,29 @@ impl BlockEditorState {
 
     /// Mouse: place or extend the caret at a window point.
     pub(crate) fn mouse_at(&mut self, at: Point<Pixels>, extend: bool, cx: &mut Context<Self>) {
+        self.mouse_at_inner(at, extend, false, cx);
+    }
+
+    /// Primary mouse press: may append empty paragraphs when clicking below
+    /// the last block (single non-extending click only).
+    pub(crate) fn mouse_at_click(
+        &mut self,
+        at: Point<Pixels>,
+        extend: bool,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let allow_append = !extend && click_count == 1;
+        self.mouse_at_inner(at, extend, allow_append, cx);
+    }
+
+    fn mouse_at_inner(
+        &mut self,
+        at: Point<Pixels>,
+        extend: bool,
+        allow_append: bool,
+        cx: &mut Context<Self>,
+    ) {
         // Block handle: a click in the left edge beside a table or code
         // block (left of its text) selects the block as a node.
         if !extend && let Some(block) = self.block_handle_at(at) {
@@ -1882,6 +1916,23 @@ impl BlockEditorState {
             self.dragging = false;
             self.selection_changed(cx);
             return;
+        }
+        if allow_append && !extend && !self.readonly && self.click_below_adds_lines {
+            let rows = self.frame.borrow().rows_below(at.y);
+            if rows > 0 {
+                self.goal_x = None;
+                self.dragging = false;
+                self.block_drag = None;
+                self.end_composition();
+                self.model.break_coalescing();
+                self.edit(
+                    EditOrigin::Command("click_append_lines"),
+                    |m| m.append_empty_paragraphs(rows).map(|_| ()),
+                    cx,
+                );
+                self.model.break_coalescing();
+                return;
+            }
         }
         let hit = self.frame.borrow().hit_test(at);
         // A click on an inline atom selects the whole atom (#3113).

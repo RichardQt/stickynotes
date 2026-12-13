@@ -296,6 +296,24 @@ impl BlockEditorModel {
         self.insert_text_at_selection(text, origin)
     }
 
+    /// Append `count` empty top-level paragraphs at the end of the document
+    /// and place the caret in the last one.
+    pub(crate) fn append_empty_paragraphs(&mut self, count: usize) -> Result<bool, CommandError> {
+        if count == 0 {
+            return Ok(false);
+        }
+        self.transact(EditOrigin::Command("append_empty_paragraphs"), |tx| {
+            let root = tx.doc.root;
+            let index = tx.doc.children(root).len();
+            let blocks: Vec<DetachedBlock> = (0..count)
+                .map(|_| DetachedBlock::paragraph(InlineText::new()))
+                .collect();
+            let last_id = blocks.last().expect("count > 0").id;
+            tx.insert(root, index, blocks)?;
+            Ok(caret(BlockPosition::new(last_id, 0)))
+        })
+    }
+
     /// Replace a `BlockSelection::Blocks` by one empty paragraph holding
     /// the caret (like Select All + typing).
     fn replace_blocks_with_paragraph(&mut self, origin: EditOrigin) -> Result<bool, CommandError> {
