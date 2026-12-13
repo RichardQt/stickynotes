@@ -267,13 +267,6 @@ pub(crate) struct Measured {
     pub(crate) child: Option<AnyElement>,
 }
 
-impl IntoElement for Measured {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Measured {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();

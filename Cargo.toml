@@ -3,11 +3,11 @@ resolver = "2"
 members = ["crates/core", "crates/app", "crates/vendor/markdown-editor"]
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 
 [workspace.dependencies]
-gpui-kit = "0.10.0"
+gpui-kit = "0.13"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset"] }

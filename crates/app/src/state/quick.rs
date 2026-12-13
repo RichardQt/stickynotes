@@ -43,7 +43,9 @@ impl AppState {
         }
 
         let Some(host) = &self.quick else {
-            self.create_quick_note(window, cx);
+            if !self.quick_opening {
+                self.create_quick_note(window, cx);
+            }
             return;
         };
         let view = host.view.clone();
@@ -104,6 +106,15 @@ impl AppState {
         cx.notify();
     }
 
+    fn create_quick_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.weak_entity();
+        let main = self.window_handle;
+        let view = cx.new(|cx| QuickNote::new(app, main, true, window, cx));
+        self.quick = Some(QuickHost { view: view.clone(), window: None });
+        self.show_quick_overlay(window, cx);
+        view.update(cx, |view, cx| view.focus_editor(window, cx));
+    }
+
     /// First use: open the quick-note window, or — when it cannot have a
     /// window of its own — show it as a card in the main window.
     fn create_quick_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,40 +123,49 @@ impl AppState {
         // `STICKYNOTES_QUICK_EMBED` forces the fallback, to try it out.
         let own_window =
             self.main_hwnd.is_some() && std::env::var_os("STICKYNOTES_QUICK_EMBED").is_none();
-        let opened = if own_window {
-            let options = quick_note::window_options(cx);
-            let app = app.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                let view = cx.new(|cx| QuickNote::new(app, main, false, window, cx));
-                view.update(cx, |view, cx| view.focus_editor(window, cx));
-                view
-            })
-            .ok()
-        } else {
-            None
-        };
-
-        if let Some((handle, view)) = opened {
-            let hwnd = handle
-                .update(cx, |_, window, _| win::hwnd_of(window))
-                .ok()
-                .flatten();
-            if let Some(hwnd) = hwnd {
-                win::round_corners(hwnd);
-                self.quick = Some(QuickHost { view: view.clone(), window: Some((handle, hwnd)) });
-                // A new window is shown, but not necessarily in front of the
-                // application the user was just working in.
-                Self::present_quick_window(handle, hwnd, view, window, cx);
-                return;
-            }
-            // A window that cannot be hidden and shown again is no use.
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        if !own_window {
+            self.create_quick_overlay(window, cx);
+            return;
         }
 
-        let view = cx.new(|cx| QuickNote::new(app, main, true, window, cx));
-        self.quick = Some(QuickHost { view: view.clone(), window: None });
-        self.show_quick_overlay(window, cx);
-        view.update(cx, |view, cx| view.focus_editor(window, cx));
+        self.quick_opening = true;
+        let options = quick_note::window_options(cx);
+        let open = gpui_kit::open_window(options, cx, move |window, cx| {
+            let view = cx.new(|cx| QuickNote::new(app, main, false, window, cx));
+            view.update(cx, |view, cx| view.focus_editor(window, cx));
+            view
+        });
+        let this = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx: &mut AsyncWindowContext| {
+                let opened = open.await.ok();
+                let _ = cx.update(|window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.quick_opening = false;
+                        if let Some((handle, view)) = opened {
+                            let hwnd = handle
+                                .update(cx, |_, window, _| win::hwnd_of(window))
+                                .ok()
+                                .flatten();
+                            if let Some(hwnd) = hwnd {
+                                win::round_corners(hwnd);
+                                this.quick = Some(QuickHost {
+                                    view: view.clone(),
+                                    window: Some((handle, hwnd)),
+                                });
+                                // A new window is shown, but not necessarily in front of the
+                                // application the user was just working in.
+                                Self::present_quick_window(handle, hwnd, view, window, cx);
+                                return;
+                            }
+                            // A window that cannot be hidden and shown again is no use.
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                        this.create_quick_overlay(window, cx);
+                    });
+                });
+            })
+            .detach();
     }
 
     /// Run a quick-note action once the current event is done. The actions

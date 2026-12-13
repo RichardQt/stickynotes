@@ -8,6 +8,7 @@
 # Scratch logs and UI-automation dumps
 *.log
 uia_*.txt
+.deja/
 
 # Screenshots and compiled helper binaries (capture note contents)
 *.png

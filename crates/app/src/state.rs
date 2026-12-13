@@ -567,6 +567,8 @@ pub struct AppState {
     /// Why that entry could not be changed.
     pub autostart_error: Option<String>,
     pub(crate) quick: Option<QuickHost>,
+    /// A separate quick-note window request is in flight.
+    quick_opening: bool,
     /// The quick note is shown as a card in the main window — the fallback
     /// when it has no window of its own.
     pub quick_overlay_open: bool,
@@ -697,6 +699,7 @@ impl AppState {
             autostart: win::autostart_enabled(),
             autostart_error: None,
             quick: None,
+            quick_opening: false,
             quick_overlay_open: false,
             quick_session: QuickSession::default(),
         };

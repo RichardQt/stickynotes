@@ -110,7 +110,7 @@ fn main() {
                 && config.close_behavior == CloseBehavior::Tray;
             let window_bounds = restored_window_bounds(config.window_bounds, cx);
 
-            let (main, _) = gpui_kit::open_window(
+            let open = gpui_kit::open_window(
                 WindowOptions {
                     show: !hidden,
                     focus: !hidden,
@@ -131,16 +131,21 @@ fn main() {
                 },
                 cx,
                 move |window, cx| cx.new(|cx| state::AppState::new(hidden, window, cx)),
-            )
-            .expect("failed to open window");
+            );
 
             // A main window that really closed is the end of the app, even
             // while the (hidden) quick-note window still exists.
-            let main_id = main.window_id();
-            cx.on_window_closed(move |cx, id| {
-                if id == main_id {
-                    cx.quit();
-                }
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let (main, _) = open.await.expect("failed to open window");
+                let main_id = main.window_id();
+                cx.update(|cx| {
+                    cx.on_window_closed(move |cx, id| {
+                        if id == main_id {
+                            cx.quit();
+                        }
+                    })
+                    .detach();
+                });
             })
             .detach();
         });
