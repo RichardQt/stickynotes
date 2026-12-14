@@ -61,6 +61,7 @@ pub const MD_QUOTE: &str = "md_quote";
 pub const MD_CODE_BLOCK: &str = "md_code_block";
 pub const MD_RULE: &str = "md_rule";
 pub const MD_TABLE: &str = "md_table";
+pub const AI_EXPAND: &str = "ai_expand";
 
 /// Every action a shortcut can be given to, in the order the settings page
 /// lists them.
@@ -95,6 +96,7 @@ pub const ACTIONS: &[ActionDef] = &[
     action(MD_CODE_BLOCK, "代码块", Group::Markdown, "Ctrl+Shift+K"),
     action(MD_RULE, "分割线", Group::Markdown, "Ctrl+Alt+H"),
     action(MD_TABLE, "插入表格", Group::Markdown, "Ctrl+Alt+T"),
+    action(AI_EXPAND, "AI 扩写选中文本", Group::Markdown, "Ctrl+Shift+E"),
 ];
 
 pub fn action_def(id: &str) -> Option<&'static ActionDef> {

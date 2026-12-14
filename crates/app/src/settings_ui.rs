@@ -5,7 +5,8 @@
 
 use crate::quick_note::{QuickAction, QUICK_H, QUICK_W};
 use crate::state::{
-    AppState, SettingsMenu, SettingsPage, StorageNote, SyncPass, WebDavTest, REPOSITORY_URL,
+    AiTestState, AppState, McpServerStatus, SettingsMenu, SettingsPage, StorageNote, SyncPass,
+    WebDavTest, REPOSITORY_URL,
 };
 use crate::ui::{
     app_logo, field_border_color, group_border_color, ios_field_shadow, lerp_rgba,
@@ -24,7 +25,7 @@ use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
-use stickynotes_core::config::{self, CloseBehavior, SyncDelayError};
+use stickynotes_core::config::{self, CloseBehavior, McpPortError, SyncDelayError};
 use stickynotes_core::shortcuts::{self, ActionDef, Combo, Group};
 
 /// Accent of the settings dialog: switches, selected items, links.
@@ -420,6 +421,15 @@ fn delay_error_text(error: SyncDelayError, in_effect: &str) -> String {
     format!("{what}。这个值没有保存，仍按 {in_effect} 秒同步。")
 }
 
+fn mcp_port_error_text(error: McpPortError, in_effect: u16) -> String {
+    let what = match error {
+        McpPortError::Empty => "请输入端口号（1024 – 65535）",
+        McpPortError::NotANumber => "端口号只能包含数字，例如 27124",
+        McpPortError::OutOfRange => "端口范围是 1024 – 65535",
+    };
+    format!("{what}。未保存，当前仍使用端口 {in_effect}。")
+}
+
 impl AppState {
     // =========================================================================
     // The dialog
@@ -440,6 +450,11 @@ impl AppState {
                 "启动、窗口行为、同步与数据存储",
                 "settings-body-general",
             ),
+            SettingsPage::Ai => (
+                "AI",
+                "模型服务商与本地 MCP 外部 Agent 接入",
+                "settings-body-ai",
+            ),
             SettingsPage::Shortcuts => (
                 "快捷键",
                 "点击按键框，再按下新的组合键",
@@ -449,6 +464,7 @@ impl AppState {
         };
         let content = match page {
             SettingsPage::General => self.render_general_page(window, cx).into_any_element(),
+            SettingsPage::Ai => self.render_ai_page(window, cx).into_any_element(),
             SettingsPage::Shortcuts => self.render_shortcuts_page(cx).into_any_element(),
             SettingsPage::About => self.render_about_page(cx).into_any_element(),
         };
@@ -521,6 +537,14 @@ impl AppState {
                 AssetIconName::Settings,
                 "通用",
                 SettingsPage::General,
+                window,
+                cx,
+            ))
+            .child(self.settings_nav_item(
+                "settings-nav-ai",
+                AssetIconName::Sparkles,
+                "AI",
+                SettingsPage::Ai,
                 window,
                 cx,
             ))
@@ -1575,6 +1599,544 @@ impl AppState {
                     reduce_motion,
                 ))
             })
+    }
+
+    // =========================================================================
+    // AI
+    // =========================================================================
+    fn render_ai_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap(px(18.))
+            .child(
+                v_flex()
+                    .gap(px(7.))
+                    .child(section_title("模型服务商"))
+                    .child(self.render_ai_provider_group(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(px(7.))
+                    .child(section_title("MCP 服务（外部 Agent 接入）"))
+                    .child(self.render_mcp_group(window, cx)),
+            )
+    }
+
+    /// Custom OpenAI-compatible provider form + real model availability probe.
+    fn render_ai_provider_group(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let reduce_motion = cx.reduce_motion();
+        let muted = rgb(INK_MUTED);
+        let testing = self.ai_test == AiTestState::Testing;
+
+        let test_status: Option<(Rgba, Option<IconName>, String)> = match &self.ai_test {
+            AiTestState::Idle => None,
+            AiTestState::Testing => Some((muted, None, "正在验证模型可用性…".to_string())),
+            AiTestState::Ok(msg) => Some((rgb(SUCCESS_INK), Some(IconName::Check), msg.clone())),
+            AiTestState::Err(msg) => Some((rgb(ERROR_INK), Some(IconName::Close), msg.clone())),
+        };
+
+        let header = h_flex()
+            .py(px(12.))
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(setting_text(
+                "服务商协议",
+                "支持任意兼容 OpenAI Chat Completions 接口的云端或本地服务，用于便签选中文本扩写。",
+            ))
+            .child(
+                h_flex()
+                    .h(px(26.))
+                    .px(px(10.))
+                    .gap(px(5.))
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(9999.))
+                    .bg(hsla(212. / 360., 0.72, 0.45, 0.10))
+                    .border_1()
+                    .border_color(hsla(212. / 360., 0.72, 0.45, 0.20))
+                    .child(
+                        Icon::new(AssetIconName::Sparkles)
+                            .size(px(11.5))
+                            .flex_none()
+                            .text_color(rgb(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(ACCENT))
+                            .child("自定义（OpenAI 兼容）"),
+                    ),
+            );
+
+        let mut form = v_flex().py(px(13.)).gap(px(11.));
+        if let Some(inputs) = &self.settings {
+            form = form
+                .child(form_field(
+                    "settings-ai-url",
+                    "API 地址（Base URL）",
+                    &inputs.ai_base_url,
+                    false,
+                    window,
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .items_start()
+                        .gap(px(11.))
+                        .child(
+                            form_field(
+                                "settings-ai-key",
+                                "API Key",
+                                &inputs.ai_api_key,
+                                true,
+                                window,
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        )
+                        .child(
+                            form_field(
+                                "settings-ai-model",
+                                "模型名称",
+                                &inputs.ai_model,
+                                false,
+                                window,
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        ),
+                )
+                .child(form_field(
+                    "settings-ai-proxy",
+                    "代理（可选）",
+                    &inputs.ai_proxy,
+                    false,
+                    window,
+                    cx,
+                ))
+                .child(form_field(
+                    "settings-ai-prompt",
+                    "扩写系统提示词（可选）",
+                    &inputs.ai_prompt,
+                    false,
+                    window,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(15.5))
+                        .text_color(muted)
+                        .child("自动补全 /chat/completions；本地 Ollama / LM Studio 等免鉴权服务可将 API Key 留空。"),
+                );
+        }
+
+        let mut actions = h_flex()
+            .pt(px(2.))
+            .items_center()
+            .gap_2p5()
+            .flex_wrap()
+            .child(
+                h_flex()
+                    .id("btn-ai-test")
+                    .h(px(30.))
+                    .px_4()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(9999.))
+                    .bg(if testing {
+                        rgb(SHELL_BG)
+                    } else {
+                        rgb(PRIMARY_BTN)
+                    })
+                    .when(!testing, |el| {
+                        el.shadow(primary_pill_shadow())
+                            .cursor_pointer()
+                            .role(Role::Button)
+                            .hover(|s| s.bg(rgb(PRIMARY_BTN_HOVER)))
+                            .active(|s| {
+                                s.bg(rgb(PRIMARY_BTN_ACTIVE))
+                                    .shadow(primary_pill_shadow_pressed())
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.test_ai_model(window, cx)),
+                            )
+                    })
+                    .when(testing, |el| {
+                        el.child(spinning_icon(
+                            "ai-test-spin",
+                            AssetIconName::RefreshCw,
+                            px(11.5),
+                            muted,
+                            reduce_motion,
+                        ))
+                    })
+                    .when(!testing, |el| {
+                        el.child(
+                            Icon::new(AssetIconName::Sparkles)
+                                .size(px(11.5))
+                                .flex_none()
+                                .text_color(rgb(0xFFFFFF)),
+                        )
+                    })
+                    .child(
+                        Label::new(if testing { "测试中…" } else { "测试模型" })
+                            .id("lbl-ai-test")
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if testing { muted } else { rgb(0xFFFFFF) }),
+                    ),
+            );
+
+        if let Some((color, icon, msg)) = test_status {
+            actions = actions.child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .items_start()
+                    .gap(px(5.))
+                    .when_some(icon, |el, ic| {
+                        el.child(
+                            Icon::new(ic)
+                                .size(px(12.))
+                                .mt(px(2.))
+                                .flex_none()
+                                .text_color(color),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .text_color(color)
+                            .child(msg),
+                    ),
+            );
+        }
+
+        group_card()
+            .child(header)
+            .child(row_divider())
+            .child(form.child(actions))
+    }
+
+    /// Built-in local Streamable HTTP MCP server card.
+    fn render_mcp_group(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let enabled = self.config.mcp.enabled;
+        let params_alpha = transition(
+            "mcp-params-alpha",
+            if enabled { 1.0_f32 } else { DISABLED_ALPHA },
+            Transition::new(Duration::from_millis(180)).ease(ease_out_cubic),
+            window,
+            cx,
+        );
+        let port_refused = self.mcp_port_error.filter(|_| enabled);
+        let in_effect_port = self.config.mcp.resolved_port();
+
+        let (dot_color, status_text, status_ink) = match &self.mcp_status {
+            McpServerStatus::Running { endpoint } => (
+                rgb(SUCCESS_INK),
+                format!("运行中 · {endpoint}"),
+                rgb(SUCCESS_INK),
+            ),
+            McpServerStatus::Error(msg) => (
+                rgb(ERROR_INK),
+                format!("启动失败：{msg}"),
+                rgb(ERROR_INK),
+            ),
+            McpServerStatus::Stopped => (
+                rgb(0x9AA3B2),
+                format!("未启用 · 将监听 {}", self.config.mcp.endpoint_url()),
+                rgb(INK_MUTED),
+            ),
+        };
+
+        let status_bar = h_flex()
+            .py(px(10.))
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(status_ink)
+                            .child(status_text),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("btn-mcp-copy")
+                    .h(px(28.))
+                    .px(px(11.))
+                    .gap(px(5.))
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(9999.))
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(if self.mcp_copied {
+                        rgb(SUCCESS_INK).into()
+                    } else {
+                        field_border_color()
+                    })
+                    .shadow(ios_field_shadow())
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .hover(|s| s.bg(rgb(0xFAFBFD)))
+                    .active(|s| s.bg(rgb(0xECEEF4)))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.copy_mcp_config(window, cx)),
+                    )
+                    .child(
+                        Icon::new(if self.mcp_copied {
+                            AssetIconName::Check
+                        } else {
+                            AssetIconName::Copy
+                        })
+                        .size(px(11.5))
+                        .flex_none()
+                        .text_color(if self.mcp_copied {
+                            rgb(SUCCESS_INK)
+                        } else {
+                            rgb(INK_SECONDARY)
+                        }),
+                    )
+                    .child(
+                        Label::new(if self.mcp_copied {
+                            "已复制配置"
+                        } else {
+                            "复制 MCP 配置"
+                        })
+                        .id("lbl-mcp-copy")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if self.mcp_copied {
+                            rgb(SUCCESS_INK)
+                        } else {
+                            rgb(INK_PRIMARY)
+                        }),
+                    ),
+            );
+
+        let mut port_row = h_flex()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .opacity(params_alpha)
+            .child(setting_text(
+                "监听端口",
+                "仅绑定本机 127.0.0.1，范围 1024 – 65535，默认 27124。",
+            ));
+        if let Some(inputs) = &self.settings {
+            let port_focused =
+                enabled && inputs.mcp_port.read(cx).focus_handle(cx).is_focused(window);
+            port_row = port_row.child(
+                div()
+                    .id("settings-mcp-port")
+                    .w(px(92.))
+                    .h(px(30.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .rounded(px(9.))
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(if port_refused.is_some() {
+                        rgb(DANGER).into()
+                    } else if port_focused {
+                        rgb(ACCENT).into()
+                    } else {
+                        field_border_color()
+                    })
+                    .shadow(if port_refused.is_some() {
+                        field_ring(DANGER)
+                    } else if port_focused {
+                        field_ring(ACCENT)
+                    } else {
+                        ios_field_shadow()
+                    })
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&inputs.mcp_port)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .disabled(!enabled),
+                        ),
+                    ),
+            );
+        }
+
+        let mut token_block = v_flex().py(px(12.)).gap(px(8.)).opacity(params_alpha);
+        if let Some(inputs) = &self.settings {
+            let token_focused =
+                enabled && inputs.mcp_token.read(cx).focus_handle(cx).is_focused(window);
+            token_block = token_block
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(setting_text(
+                            "访问令牌（Bearer Token）",
+                            "外部 Agent 请求头需携带 Authorization: Bearer <令牌>；留空则仅校验本机环回。",
+                        ))
+                        .child(
+                            settings_pill("btn-mcp-regen", "重新生成", enabled).when(enabled, |el| {
+                                el.on_click(cx.listener(|this, _, window, cx| {
+                                    this.regenerate_mcp_token(window, cx);
+                                }))
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-mcp-token")
+                        .h(px(33.))
+                        .pl(px(3.))
+                        .pr(px(6.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(9.5))
+                        .bg(rgb(0xFFFFFF))
+                        .border_1()
+                        .border_color(if token_focused {
+                            rgb(ACCENT).into()
+                        } else {
+                            field_border_color()
+                        })
+                        .shadow(if token_focused {
+                            field_ring(ACCENT)
+                        } else {
+                            ios_field_shadow()
+                        })
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&inputs.mcp_token)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .mask_toggle()
+                                    .disabled(!enabled),
+                            ),
+                        ),
+                );
+        }
+
+        group_card()
+            .child(
+                h_flex()
+                    .py(px(12.))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(setting_text(
+                        "启用本地 MCP 服务",
+                        "提供 Streamable HTTP 接口（list_notes / get_note / create_note / update_note / delete_note），供外部 Agent 管理便签。",
+                    ))
+                    .child(
+                        settings_switch(
+                            "sw-mcp-enabled",
+                            enabled,
+                            rgb(ACCENT),
+                            window,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let on = !this.config.mcp.enabled;
+                            this.set_mcp_enabled(on, window, cx);
+                        })),
+                    ),
+            )
+            .child(row_divider())
+            .child(status_bar)
+            .child(row_divider())
+            .child(
+                v_flex()
+                    .py(px(12.))
+                    .gap(px(7.))
+                    .child(port_row)
+                    .when_some(port_refused, |el, error| {
+                        el.child(
+                            error_line(mcp_port_error_text(error, in_effect_port))
+                                .id("settings-mcp-port-error"),
+                        )
+                    }),
+            )
+            .child(row_divider())
+            .child(token_block)
+            .child(row_divider())
+            .child(
+                h_flex()
+                    .py(px(12.))
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .opacity(params_alpha)
+                    .child(setting_text(
+                        "允许外部 Agent 删除便签",
+                        "关闭后将隐藏并拒绝 delete_note 调用，仅允许读取、新建与更新便签。",
+                    ))
+                    .child(
+                        settings_switch(
+                            "sw-mcp-delete",
+                            self.config.mcp.allow_delete,
+                            rgb(ACCENT),
+                            window,
+                            cx,
+                        )
+                        .when(enabled, |el| {
+                            el.on_click(cx.listener(|this, _, window, cx| {
+                                let on = !this.config.mcp.allow_delete;
+                                this.set_mcp_allow_delete(on, window, cx);
+                            }))
+                        }),
+                    ),
+            )
+            .child(row_divider())
+            .child(
+                h_flex()
+                    .py(px(11.))
+                    .items_start()
+                    .gap(px(7.))
+                    .child(
+                        Icon::new(AssetIconName::ShieldCheck)
+                            .size(px(13.5))
+                            .mt(px(1.5))
+                            .flex_none()
+                            .text_color(rgb(SUCCESS_INK)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .line_height(px(16.5))
+                            .text_color(rgb(INK_MUTED))
+                            .child("远程同步冲突保护：外部 Agent 通过 MCP 写入或删除便签期间，自动暂停 WebDAV 后台拉取并拦截在途同步的覆盖与删除；若远端时钟偏快也会自动推高本地版本，编辑静止约 10 秒后安全上传。"),
+                    ),
+            )
     }
 
     // =========================================================================

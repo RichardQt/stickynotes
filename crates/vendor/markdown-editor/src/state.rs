@@ -719,6 +719,53 @@ impl BlockEditorState {
         self.after_edit(EditOrigin::Api, cx);
         Ok(())
     }
+    pub fn has_non_empty_selection(&self) -> bool {
+        self.model.has_non_empty_selection()
+    }
+    pub fn selected_markdown(&self) -> Option<String> {
+        self.model.selected_markdown()
+    }
+    pub fn selected_plain_text(&self) -> Option<String> {
+        self.model.selected_plain_text()
+    }
+    pub fn replace_captured_markdown(
+        &mut self,
+        range: &mut super::CapturedRange,
+        markdown: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), super::CapturedRangeError> {
+        if self.readonly || self.marked.is_some() {
+            return Err(super::CapturedRangeError::Stale);
+        }
+        self.model.replace_captured_markdown(range, markdown)?;
+        self.after_edit(EditOrigin::Api, cx);
+        Ok(())
+    }
+    pub fn insert_after_captured_markdown(
+        &mut self,
+        range: &mut super::CapturedRange,
+        markdown: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), super::CapturedRangeError> {
+        if self.readonly || self.marked.is_some() {
+            return Err(super::CapturedRangeError::Stale);
+        }
+        self.model.insert_after_captured_markdown(range, markdown)?;
+        self.after_edit(EditOrigin::Api, cx);
+        Ok(())
+    }
+    pub fn insert_markdown_at_caret(
+        &mut self,
+        markdown: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), super::CommandError> {
+        if self.readonly || self.marked.is_some() {
+            return Ok(());
+        }
+        self.model.insert_markdown_at_caret(markdown)?;
+        self.after_edit(EditOrigin::Api, cx);
+        Ok(())
+    }
     pub fn select_end(&mut self, cx: &mut Context<Self>) -> Result<(), super::SelectionError> {
         self.model.select_end()?;
         self.selection_changed(cx);

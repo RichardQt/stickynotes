@@ -123,3 +123,31 @@ fn long_nested_source_is_shared_per_revision_not_per_selection() {
         warm_time
     );
 }
+
+#[test]
+fn captured_markdown_replace_and_insert_after_are_single_undo() {
+    let mut editor = model("before target after");
+    assert!(!editor.has_non_empty_selection());
+    select(&mut editor, 0, 7..13);
+    assert!(editor.has_non_empty_selection());
+    assert_eq!(editor.selected_markdown().as_deref(), Some("target"));
+    assert_eq!(editor.selected_plain_text().as_deref(), Some("target"));
+
+    let mut range = editor.capture_selection().unwrap();
+    editor
+        .replace_captured_markdown(&mut range, "**expanded** text")
+        .unwrap();
+    assert_eq!(editor.source(), "before **expanded** text after");
+    assert!(editor.undo());
+    assert_eq!(editor.source(), "before target after");
+
+    select(&mut editor, 0, 0..19);
+    let mut range = editor.capture_selection().unwrap();
+    editor
+        .insert_after_captured_markdown(&mut range, "第二段 **扩写**")
+        .unwrap();
+    assert_eq!(editor.source(), "before target after\n\n第二段 **扩写**");
+    assert!(editor.undo());
+    assert_eq!(editor.source(), "before target after");
+    assert_invariants(&editor);
+}

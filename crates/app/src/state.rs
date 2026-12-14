@@ -17,8 +17,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+mod ai_mcp;
 mod keys;
 mod quick;
 mod shell;
@@ -181,6 +184,47 @@ pub enum StorageNote {
     Error(String),
 }
 
+/// Result of the AI settings "测试模型" probe.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AiTestState {
+    Idle,
+    Testing,
+    Ok(String),
+    Err(String),
+}
+
+/// Live state of the built-in local MCP server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpServerStatus {
+    Stopped,
+    Running { endpoint: String },
+    Error(String),
+}
+
+/// Lifecycle of an in-note AI text expansion request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AiExpandStatus {
+    Ready,
+    Generating,
+    Done,
+    Error(String),
+}
+
+/// Active state of the toolbar AI text expansion popover.
+pub struct AiExpandPopover {
+    pub note_id: String,
+    pub note_title: String,
+    pub editor: Entity<BlockEditorState>,
+    pub capture: Option<markdown_editor::CapturedRange>,
+    pub selected_text: String,
+    pub mode: stickynotes_core::ai::ExpandMode,
+    pub status: AiExpandStatus,
+    pub output: String,
+    pub anchor: Point<Pixels>,
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub request_id: u64,
+}
+
 /// Settings dialog form fields, created on first open.
 pub struct SettingsInputs {
     pub url: Entity<InputState>,
@@ -191,12 +235,22 @@ pub struct SettingsInputs {
     pub proxy: Entity<InputState>,
     /// Seconds between the last edit and the automatic upload.
     pub delay: Entity<InputState>,
+    /// AI settings (custom OpenAI-compatible provider).
+    pub ai_base_url: Entity<InputState>,
+    pub ai_api_key: Entity<InputState>,
+    pub ai_model: Entity<InputState>,
+    pub ai_proxy: Entity<InputState>,
+    pub ai_prompt: Entity<InputState>,
+    /// Local MCP server settings.
+    pub mcp_port: Entity<InputState>,
+    pub mcp_token: Entity<InputState>,
 }
 
 /// The pages of the settings dialog, in the order of its left column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
     General,
+    Ai,
     Shortcuts,
     About,
 }
@@ -205,8 +259,9 @@ impl SettingsPage {
     pub const fn index(self) -> usize {
         match self {
             Self::General => 0,
-            Self::Shortcuts => 1,
-            Self::About => 2,
+            Self::Ai => 1,
+            Self::Shortcuts => 2,
+            Self::About => 3,
         }
     }
 }
@@ -527,6 +582,30 @@ pub struct AppState {
     /// Last shown editor popover kept across exit fade-out for `Presence`.
     pub editor_popover_last: Option<EditorPopover>,
 
+    // AI model & in-note expansion
+    pub ai_test: AiTestState,
+    pub ai_menu_open: bool,
+    pub ai_menu_anchor: Point<Pixels>,
+    pub ai_expand_open: bool,
+    pub ai_expand: Option<AiExpandPopover>,
+    pub ai_expand_input: Option<Entity<InputState>>,
+    pub ai_expand_scroll: ScrollHandle,
+    ai_expand_req_seq: u64,
+
+    // Local MCP server & WebDAV conflict protection
+    pub mcp_status: McpServerStatus,
+    pub mcp_port_error: Option<config::McpPortError>,
+    mcp_port_epoch: u64,
+    pub mcp_copied: bool,
+    mcp_copied_epoch: u64,
+    mcp_server: Option<stickynotes_core::mcp::McpServerHandle>,
+    /// Monotonically bumped on every MCP write; compared against the sequence
+    /// captured when a WebDAV pass started so in-flight syncs never clobber or
+    /// delete notes recently edited by an external agent.
+    mcp_write_seq: u64,
+    mcp_protected_ids: HashMap<String, u64>,
+    mcp_active_until: Option<Instant>,
+
     // Settings dialog
     pub settings_page: SettingsPage,
     /// `+1.0` when navigating down the settings rail, `-1.0` when navigating up.
@@ -698,6 +777,23 @@ impl AppState {
             link_popover_open: false,
             editor_popover: None,
             editor_popover_last: None,
+            ai_test: AiTestState::Idle,
+            ai_menu_open: false,
+            ai_menu_anchor: point(px(0.), px(0.)),
+            ai_expand_open: false,
+            ai_expand: None,
+            ai_expand_input: None,
+            ai_expand_scroll: ScrollHandle::new(),
+            ai_expand_req_seq: 0,
+            mcp_status: McpServerStatus::Stopped,
+            mcp_port_error: None,
+            mcp_port_epoch: 0,
+            mcp_copied: false,
+            mcp_copied_epoch: 0,
+            mcp_server: None,
+            mcp_write_seq: 0,
+            mcp_protected_ids: HashMap::new(),
+            mcp_active_until: None,
             settings_page: SettingsPage::General,
             settings_page_dir: 1.0,
             settings_page_seq: 0,
@@ -729,6 +825,7 @@ impl AppState {
         app.start_shell(window, cx);
         if app.startup_error.is_none() {
             app.start_session(window, cx);
+            app.sync_mcp_server(window, cx);
         }
         app.start_background_loop(window, cx);
         app
@@ -994,6 +1091,14 @@ impl AppState {
         self.current_stats = (0, 0);
         self.link_popover_open = false;
         self.link_popover = None;
+        if let Some(pop) = &mut self.ai_expand {
+            if let Some(flag) = pop.cancel.take() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.ai_menu_open = false;
+        self.ai_expand_open = false;
+        self.ai_expand = None;
     }
 
     pub fn ensure_selection_after_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1640,6 +1745,7 @@ impl AppState {
         if self.config.webdav_auto
             && self.config.webdav_configured()
             && !self.webdav_syncing
+            && !self.is_mcp_edit_cooling()
             && Instant::now() >= self.webdav_next_try
         {
             self.start_webdav_sync(window, cx, SyncPass::Quiet);
@@ -1653,6 +1759,7 @@ impl AppState {
             || !self.config.webdav_auto
             || !self.config.webdav_configured()
             || self.webdav_syncing
+            || self.is_mcp_edit_cooling()
         {
             return;
         }
@@ -1719,6 +1826,10 @@ impl AppState {
         self.confirm_clear = None;
         self.danger_note = None;
         self.about_copied = false;
+        self.ai_test = AiTestState::Idle;
+        self.mcp_copied = false;
+        self.mcp_port_error = None;
+        self.mcp_port_epoch = self.mcp_port_epoch.wrapping_add(1);
         // It may have been switched off in Task Manager since the last look.
         self.autostart = win::autostart_enabled();
         self.autostart_error = None;
@@ -1730,6 +1841,12 @@ impl AppState {
         if let Some(s) = &self.settings {
             let shown = config::format_sync_delay_secs(self.config.sync_delay_ms);
             s.delay.update(cx, |s, cx| s.set_value(shown, window, cx));
+            let shown_port = self.config.mcp.resolved_port().to_string();
+            s.mcp_port
+                .update(cx, |s, cx| s.set_value(shown_port, window, cx));
+            let token = self.config.mcp.token.clone();
+            s.mcp_token
+                .update(cx, |s, cx| s.set_value(token, window, cx));
         }
         // The dialog itself takes the focus — not one of its fields, where a
         // stray key press would edit a setting, and not the note behind it.
@@ -1809,7 +1926,69 @@ impl AppState {
             s.set_value(w.proxy.clone(), window, cx);
             s
         });
-        self.settings = Some(SettingsInputs { url, user, pass, dir, proxy, delay });
+        let a = self.config.ai.clone();
+        let ai_base_url = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(config::DEFAULT_AI_BASE_URL);
+            s.set_value(a.base_url.clone(), window, cx);
+            s
+        });
+        let ai_api_key = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("sk-…（本地免密服务可留空）");
+            s.set_value(a.api_key.clone(), window, cx);
+            s.set_masked(true, window, cx);
+            s
+        });
+        let ai_model = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("例如 gpt-4o-mini / deepseek-chat");
+            s.set_value(a.model.clone(), window, cx);
+            s
+        });
+        let ai_proxy = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("http://127.0.0.1:7890（留空则直连）");
+            s.set_value(a.proxy.clone(), window, cx);
+            s
+        });
+        let ai_prompt = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("留空则使用内置高质量 Markdown 扩写提示词");
+            s.set_value(a.expand_prompt.clone(), window, cx);
+            s
+        });
+        let m = self.config.mcp.clone();
+        let mcp_port = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("27124");
+            s.set_value(m.resolved_port().to_string(), window, cx);
+            s
+        });
+        cx.subscribe_in(&mcp_port, window, |this, input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = input.read(cx).value().to_string();
+                this.on_mcp_port_typed(&text, window, cx);
+            }
+        })
+        .detach();
+        let mcp_token = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("留空表示本机免鉴权，建议生成令牌");
+            s.set_value(m.token.clone(), window, cx);
+            s.set_masked(true, window, cx);
+            s
+        });
+        self.settings = Some(SettingsInputs {
+            url,
+            user,
+            pass,
+            dir,
+            proxy,
+            delay,
+            ai_base_url,
+            ai_api_key,
+            ai_model,
+            ai_proxy,
+            ai_prompt,
+            mcp_port,
+            mcp_token,
+        });
     }
 
     /// The sync-delay field changed. A valid delay takes effect and is saved
@@ -1852,8 +2031,9 @@ impl AppState {
     /// Copy the form back into the config and persist it. Returns whether the
     /// WebDAV connection (server, credentials, collection or proxy) actually
     /// changed — the only case that is worth a sync of its own.
-    fn persist_settings(&mut self, cx: &App) -> bool {
+    fn persist_settings(&mut self, cx: &App) -> (bool, bool) {
         let before = self.config.webdav.clone();
+        let before_mcp_token = self.config.mcp.token.clone();
         if let Some(s) = &self.settings {
             self.config.webdav.url = s.url.read(cx).value().trim().to_string();
             self.config.webdav.username = s.user.read(cx).value().trim().to_string();
@@ -1865,12 +2045,21 @@ impl AppState {
                 dir
             };
             self.config.webdav.proxy = s.proxy.read(cx).value().trim().to_string();
+
+            self.config.ai.base_url = s.ai_base_url.read(cx).value().trim().to_string();
+            self.config.ai.api_key = s.ai_api_key.read(cx).value().trim().to_string();
+            self.config.ai.model = s.ai_model.read(cx).value().trim().to_string();
+            self.config.ai.proxy = s.ai_proxy.read(cx).value().trim().to_string();
+            self.config.ai.expand_prompt = s.ai_prompt.read(cx).value().trim().to_string();
+
+            self.config.mcp.token = s.mcp_token.read(cx).value().trim().to_string();
         }
         let target_changed = before.url != self.config.webdav.url
             || before.username != self.config.webdav.username
             || before.password != self.config.webdav.password
             || before.dir != self.config.webdav.dir;
         let proxy_changed = before.proxy != self.config.webdav.proxy;
+        let mcp_changed = before_mcp_token != self.config.mcp.token;
         if target_changed {
             // The version cache and the "directory exists" assumption belong
             // to the old server/credentials.
@@ -1888,20 +2077,23 @@ impl AppState {
         if let Err(e) = self.config.save() {
             self.status = SyncStatus::Error(format!("保存设置失败：{e}"));
         }
-        target_changed || proxy_changed
+        (target_changed || proxy_changed, mcp_changed)
     }
 
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.show_settings {
             return;
         }
-        let target_changed = self.persist_settings(cx);
+        let (target_changed, mcp_changed) = self.persist_settings(cx);
         self.show_settings = false;
         self.pending_adopt = None;
         self.settings_menu = None;
         self.set_recording(None);
         self.shortcut_error = None;
         self.confirm_clear = None;
+        if mcp_changed && self.config.mcp.enabled {
+            self.sync_mcp_server(window, cx);
+        }
         // Return focus from the unmounting modal fields back to the open note.
         if let Some(editor) = &self.editor {
             let handle = editor.read(cx).focus_handle(cx);
@@ -2453,6 +2645,7 @@ impl AppState {
         // snapshot and must survive the pass's pruned ledger.
         let deletions_before: std::collections::BTreeSet<String> =
             ledger.deleted.keys().cloned().collect();
+        let pass_mcp_seq = self.mcp_write_seq;
         let generation = self.store_generation;
         let this = cx.weak_entity();
         cx.notify();
@@ -2475,7 +2668,14 @@ impl AppState {
                     })
                     .await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.finish_webdav_sync(result, generation, deletions_before, window, cx);
+                    this.finish_webdav_sync(
+                        result,
+                        generation,
+                        deletions_before,
+                        pass_mcp_seq,
+                        window,
+                        cx,
+                    );
                 });
             })
             .detach();
@@ -2488,14 +2688,22 @@ impl AppState {
         }
         self.webdav_epoch = self.webdav_epoch.wrapping_add(1);
         let epoch = self.webdav_epoch;
-        // How long to wait is the user's choice (settings › 通用).
-        let delay = self.config.sync_delay();
+        // How long to wait is the user's choice (settings › 通用). If an MCP
+        // agent edit is currently within its cooldown window, wait until after
+        // it settles so local agent edits are not interrupted.
+        let mut delay = self.config.sync_delay();
+        if let Some(until) = self.mcp_active_until {
+            let now = Instant::now();
+            if until > now {
+                delay = delay.max(until.saturating_duration_since(now) + Duration::from_millis(200));
+            }
+        }
         let this = cx.weak_entity();
         window
             .spawn(cx, async move |cx: &mut AsyncWindowContext| {
                 cx.background_executor().timer(delay).await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if this.webdav_epoch == epoch {
+                    if this.webdav_epoch == epoch && !this.is_mcp_edit_cooling() {
                         this.start_webdav_sync(window, cx, SyncPass::Visible);
                     }
                 });
@@ -2533,6 +2741,7 @@ impl AppState {
         result: Result<webdav::SyncOutcome, String>,
         generation: u64,
         deletions_before: std::collections::BTreeSet<String>,
+        pass_mcp_seq: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2605,7 +2814,18 @@ impl AppState {
                 let mut changed = false;
                 let mut write_error = None;
 
+                let mut mcp_guarded = false;
                 for id in &report.deleted_local {
+                    // Protect any note created/edited by MCP during this pass
+                    // or active cooldown from remote tombstone deletion.
+                    if self.is_mcp_protected(id, pass_mcp_seq) {
+                        debug_log(&format!(
+                            "webdav tombstone blocked by mcp protection id={}",
+                            short_id(id)
+                        ));
+                        mcp_guarded = true;
+                        continue;
+                    }
                     // The file was removed on another device and this device
                     // had no newer edit when the pass compared them: follow
                     // the deletion — unless the note was edited meanwhile, in
@@ -2645,6 +2865,19 @@ impl AppState {
                         ));
                         continue;
                     }
+                    // Protect notes touched by MCP from remote overwrites, and
+                    // push local version past remote clock skew so the next
+                    // upload definitively wins.
+                    if self.is_mcp_protected(&note.id, pass_mcp_seq) {
+                        let remote_ver = note.updated_at.max(note.meta_updated_at);
+                        let _ = self.store.bump_note_version(&note.id, remote_ver);
+                        debug_log(&format!(
+                            "webdav remote overwrite blocked by mcp protection id={}",
+                            short_id(&note.id)
+                        ));
+                        mcp_guarded = true;
+                        continue;
+                    }
                     // A note that became newer here while the pass ran keeps
                     // its text (`apply_remote` returns false).
                     let applied = self.store.apply_remote(&RemoteUpdate {
@@ -2667,6 +2900,10 @@ impl AppState {
                         }
                         Err(e) => write_error = Some(format!("写入远端便签失败：{e}")),
                     }
+                }
+                self.prune_mcp_protections(pass_mcp_seq);
+                if mcp_guarded && self.config.webdav_auto && self.config.webdav_configured() {
+                    self.schedule_webdav_sync(window, cx);
                 }
 
                 if changed {

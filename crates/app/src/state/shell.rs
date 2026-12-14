@@ -79,6 +79,7 @@ impl AppState {
         cx.on_app_quit(|this, cx| {
             this.flush_pending_save(cx);
             this.quick_write(cx);
+            this.stop_mcp_server();
             // A move or resize in the last moment may still be waiting for
             // its debounce.
             let _ = this.config.save();

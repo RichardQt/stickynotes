@@ -267,6 +267,19 @@ impl NoteStore {
             .ok_or_else(|| StoreError::NoteNotFound(id.to_string()))
     }
 
+    /// Ensure a live note's version is strictly greater than `floor` (e.g. when
+    /// a local MCP edit collides with a remote copy whose clock was ahead, so
+    /// the next WebDAV upload definitively wins instead of being overwritten).
+    pub fn bump_note_version(&self, id: &str, floor: i64) -> Result<bool> {
+        let target = floor.saturating_add(1).max(ticks::now_ticks());
+        let changed = self.conn.execute(
+            "UPDATE note SET updated_at = MAX(?1, updated_at + 1, meta_updated_at + 1) \
+             WHERE id = ?2 AND deleted_at IS NULL AND MAX(updated_at, meta_updated_at) <= ?3",
+            params![target, id, floor],
+        )? > 0;
+        Ok(changed)
+    }
+
     /// Set a note's paper colour. Returns whether it changed; a change makes a
     /// new version of the note for sync.
     pub fn set_theme(&self, id: &str, theme: &str) -> Result<bool> {
@@ -1182,5 +1195,35 @@ mod tests {
         ));
         assert!(busy.is_busy());
         assert!(!StoreError::NoteNotFound("x".into()).is_busy());
+    }
+
+    #[test]
+    fn bump_note_version_outpaces_remote_clock_skew() {
+        let store = store();
+        let id = store.create_note("MCP 编辑后的本地内容", "White").unwrap();
+        let local_ver = store.note_version(&id).unwrap().unwrap();
+        let future_remote = local_ver + 10_000_000;
+
+        assert!(store.bump_note_version(&id, future_remote).unwrap());
+        let bumped = store.note_version(&id).unwrap().unwrap();
+        assert!(bumped > future_remote);
+
+        // Now a remote update carrying `future_remote` cannot overwrite local.
+        let applied = store
+            .apply_remote(&RemoteUpdate {
+                id: &id,
+                markdown: "远端旧内容",
+                theme: "Yellow",
+                updated_at: future_remote,
+                meta_updated_at: 0,
+                tags: &[],
+                pinned: false,
+            })
+            .unwrap();
+        assert!(!applied);
+        assert_eq!(
+            store.note_markdown(&id).unwrap().as_deref(),
+            Some("MCP 编辑后的本地内容")
+        );
     }
 }

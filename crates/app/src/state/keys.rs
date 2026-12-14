@@ -131,6 +131,41 @@ impl AppState {
             self.on_quick_keystroke(event, plain, ctrl_only, &combo, cx);
             return;
         }
+        if self.ai_menu_open {
+            if plain && key == "escape" {
+                cx.stop_propagation();
+                self.close_ai_context_menu(cx);
+                return;
+            }
+            self.close_ai_context_menu(cx);
+        }
+        if self.ai_expand_open {
+            if plain && key == "escape" {
+                cx.stop_propagation();
+                self.close_ai_expand_popover(true, window, cx);
+            } else if ctrl_only && key == "enter" {
+                let done = self
+                    .ai_expand
+                    .as_ref()
+                    .is_some_and(|p| p.status == super::AiExpandStatus::Done && !p.output.trim().is_empty());
+                if done {
+                    cx.stop_propagation();
+                    if self.ai_expand_capture_is_current(cx) {
+                        self.apply_ai_expand_replace(window, cx);
+                    } else {
+                        self.apply_ai_expand_at_caret(window, cx);
+                    }
+                }
+            } else if self
+                .keymap
+                .action_for(&combo)
+                .is_some_and(|a| a.id == shortcuts::AI_EXPAND)
+            {
+                cx.stop_propagation();
+                self.close_ai_expand_popover(true, window, cx);
+            }
+            return;
+        }
         if self.link_popover_open {
             if plain && key == "escape" {
                 cx.stop_propagation();
@@ -238,6 +273,8 @@ impl AppState {
                     cx.stop_propagation();
                     if action.id == shortcuts::MD_LINK {
                         self.open_link_popover(window, cx);
+                    } else if action.id == shortcuts::AI_EXPAND {
+                        self.open_ai_expand_popover(window, cx);
                     } else {
                         run_md_action(&editor, action.id, cx);
                     }

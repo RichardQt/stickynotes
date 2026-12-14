@@ -1,5 +1,7 @@
 use crate::settings_ui::{field_ring, ACCENT, DANGER, ERROR_INK};
-use crate::state::{md_command, AppState, EditorPopover, MdTip, SyncStatus, ThemeSpec, THEMES};
+use crate::state::{
+    md_command, AiExpandStatus, AppState, EditorPopover, MdTip, SyncStatus, ThemeSpec, THEMES,
+};
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::animation::{cubic_bezier, ease_out_cubic};
 use gpui_kit::base::{
@@ -22,6 +24,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use stickynotes_core::ai::ExpandMode;
 use stickynotes_core::config::NoteSort;
 use stickynotes_core::shortcuts;
 use stickynotes_core::store::model::NoteSummary;
@@ -30,6 +33,10 @@ use stickynotes_core::ticks;
 const SIDEBAR_W: Pixels = px(206.);
 const LIST_PANE_W: Pixels = px(266.);
 pub(crate) const TITLEBAR_H: Pixels = px(38.);
+/// Viewport width below which the markdown toolbar folds secondary list/block
+/// tools into `更多格式` (`MdMore`) so both the left AI icon and the right `…`
+/// trigger stay comfortably visible down to the 1000px minimum window width.
+const MD_TOOLBAR_NARROW_W: Pixels = px(1155.);
 
 /// Note title type size and the line box that holds it. The line box must
 /// clear the font's full ascent + descent (about 1.33em for the system UI
@@ -475,6 +482,32 @@ impl Render for AppState {
             .then(|| self.render_link_popover(link_presence.progress, window, cx))
             .flatten();
 
+        let ai_transition = if self.ai_expand_open {
+            Transition::new(Duration::from_millis(165)).ease(cubic_bezier(0.16, 1.0, 0.3, 1.0))
+        } else {
+            Transition::new(Duration::from_millis(115)).ease(ease_out_cubic)
+        };
+        let ai_presence = Presence::new("ai-expand-popover", self.ai_expand_open)
+            .transition(ai_transition)
+            .sample(window, cx);
+        let ai_expand_popover = ai_presence
+            .should_render()
+            .then(|| self.render_ai_expand_popover(ai_presence.progress, window, cx))
+            .flatten();
+
+        let ai_menu_transition = if self.ai_menu_open {
+            Transition::new(Duration::from_millis(150)).ease(cubic_bezier(0.16, 1.0, 0.3, 1.0))
+        } else {
+            Transition::new(Duration::from_millis(105)).ease(ease_out_cubic)
+        };
+        let ai_menu_presence = Presence::new("ai-context-menu", self.ai_menu_open)
+            .transition(ai_menu_transition)
+            .sample(window, cx);
+        let ai_context_menu = ai_menu_presence
+            .should_render()
+            .then(|| self.render_ai_context_menu(ai_menu_presence.progress, window, cx))
+            .flatten();
+
         if let Some(pop) = self.editor_popover {
             self.editor_popover_last = Some(pop);
         }
@@ -572,6 +605,8 @@ impl Render for AppState {
             .when_some(tip_overlay, |el, overlay| el.child(overlay))
             .when_some(editor_popover, |el, popover| el.child(popover))
             .when_some(link_popover, |el, popover| el.child(popover))
+            .when_some(ai_context_menu, |el, menu| el.child(menu))
+            .when_some(ai_expand_popover, |el, popover| el.child(popover))
             .when_some(settings_modal, |el, modal| el.child(modal))
             .when_some(confirm_modal, |el, modal| el.child(modal))
             .when_some(quick_overlay, |el, overlay| el.child(overlay))
@@ -2393,7 +2428,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_white_paper = theme.name == "White";
-        let narrow = window.viewport_size().width < px(1095.);
+        let narrow = window.viewport_size().width < MD_TOOLBAR_NARROW_W;
         let md_strip = self.render_md_toolbar(editor, is_white_paper, narrow, window, cx);
         let palette = self.render_palette_capsule(theme, narrow, window, cx);
         let scrolled = self.scroll.offset().y < px(-2.);
@@ -2443,6 +2478,7 @@ impl AppState {
             link,
             can_link,
             in_quote,
+            has_selection,
         ) = {
             let e = editor.read(cx);
             let m = e.model();
@@ -2459,6 +2495,7 @@ impl AppState {
                 m.mark_state(MarkKind::Link) != MarkState::Off || e.link_at_caret().is_some(),
                 e.link_target().is_some(),
                 m.in_blockquote(),
+                e.has_non_empty_selection(),
             )
         };
         let (in_bullet, in_ordered, in_task) = {
@@ -2679,21 +2716,22 @@ impl AppState {
             in_bullet,
             shortcuts::MD_BULLET,
         ));
-        row = row.child(btn(
-            "md-ordered",
-            AssetIconName::ListOrdered,
-            in_ordered,
-            shortcuts::MD_ORDERED,
-        ));
-        row = row.child(btn(
-            "md-task",
-            AssetIconName::ListChecks,
-            in_task,
-            shortcuts::MD_TASK,
-        ));
-        // In narrow windows the 4 block tools fold into an overflow trigger so
-        // every formatting action stays reachable without clipping the pill.
+        // In narrow windows (< 1155px), secondary list & block tools fold into
+        // `更多格式` (`MdMore`), keeping total toolbar width at 325px inside the
+        // 348px budget at 1000px min window width — neither `AI` nor `…` clips.
         if !narrow {
+            row = row.child(btn(
+                "md-ordered",
+                AssetIconName::ListOrdered,
+                in_ordered,
+                shortcuts::MD_ORDERED,
+            ));
+            row = row.child(btn(
+                "md-task",
+                AssetIconName::ListChecks,
+                in_task,
+                shortcuts::MD_TASK,
+            ));
             row = row.child(btn(
                 "md-quote",
                 AssetIconName::TextQuote,
@@ -2720,8 +2758,11 @@ impl AppState {
             ));
         } else {
             let more_app = app.clone();
-            let more_active =
-                self.editor_popover == Some(EditorPopover::MdMore) || in_quote || in_code_block;
+            let more_active = self.editor_popover == Some(EditorPopover::MdMore)
+                || in_ordered
+                || in_task
+                || in_quote
+                || in_code_block;
             row = row.child(md_tb_icon(
                 "md-more",
                 "更多格式",
@@ -2746,9 +2787,108 @@ impl AppState {
             ));
         }
 
+        // Pinned at the far left of the toolbar capsule (outside `overflow_hidden`)
+        // so narrowing the window can never clip or conceal the AI trigger.
+        let ai_active = self.ai_expand_open;
+        let ai_generating = self
+            .ai_expand
+            .as_ref()
+            .is_some_and(|p| p.status == AiExpandStatus::Generating);
+        let ai_ready = has_selection || ai_active || ai_generating;
+        let ai_ready_t = transition(
+            "md-ai-ready-t",
+            if ai_ready { 1.0_f32 } else { 0.0_f32 },
+            Transition::new(Duration::from_millis(180)).ease(ease_out_cubic),
+            window,
+            cx,
+        );
+        let reduce_motion = cx.reduce_motion();
+        let ai_app = app.clone();
+        let ai_bounds = bounds.clone();
+        let ai_tip_label = if has_selection {
+            "AI 扩写选中内容"
+        } else {
+            "AI 扩写（选中文字或右键正文唤起）"
+        };
+        let ai_btn = h_flex()
+            .id("md-ai")
+            .h(px(22.))
+            .px(px(if !narrow && ai_ready { 7. } else { 5. }))
+            .gap(px(4.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(9999.))
+            .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(ai_tip_label)
+            .bg(if ai_active {
+                hsla(212. / 360., 0.72, 0.45, 0.18)
+            } else {
+                hsla(212. / 360., 0.72, 0.45, 0.11 * ai_ready_t)
+            })
+            .border_1()
+            .border_color(if ai_active {
+                hsla(212. / 360., 0.72, 0.45, 0.34)
+            } else {
+                hsla(212. / 360., 0.72, 0.45, 0.22 * ai_ready_t)
+            })
+            .hover(move |s| {
+                s.bg(if ai_ready {
+                    hsla(212. / 360., 0.72, 0.45, 0.19)
+                } else {
+                    ink(0.065)
+                })
+            })
+            .active(move |s| {
+                s.bg(if ai_ready {
+                    hsla(212. / 360., 0.72, 0.45, 0.25)
+                } else {
+                    ink(0.11)
+                })
+            })
+            .on_hover(hover_for("md-ai", ai_tip_label, shortcuts::AI_EXPAND))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                ai_app.update(cx, |this, cx| {
+                    this.toggle_ai_expand_popover(window, cx);
+                });
+            })
+            .on_prepaint(move |rect, _, _| {
+                ai_bounds.borrow_mut().insert("md-ai", rect);
+            })
+            .child(if ai_generating {
+                spinning_icon(
+                    "md-ai-spin",
+                    AssetIconName::RefreshCw,
+                    px(12.5),
+                    rgb(ACCENT),
+                    reduce_motion,
+                )
+            } else {
+                Icon::new(AssetIconName::Sparkles)
+                    .size(px(12.5))
+                    .flex_none()
+                    .text_color(if ai_ready {
+                        Hsla::from(rgb(ACCENT))
+                    } else {
+                        ink(0.62)
+                    })
+                    .into_any_element()
+            })
+            .when(!narrow && ai_ready, |el| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ACCENT))
+                        .child(if ai_generating { "扩写中" } else { "AI" }),
+                )
+            });
+
         // Borderless iOS translucent capsule: outer pill owns the rounded fill
-        // and whisper elevation; the inner div clips instead, so `ContentMask`
-        // never rounds off the pill's own corners.
+        // and whisper elevation; `ai_btn` sits pinned on the left outside the
+        // clipping region so shrinking the window never hides it.
         h_flex()
             .min_w_0()
             .h(px(30.))
@@ -2757,6 +2897,8 @@ impl AppState {
             .rounded(px(9999.))
             .bg(paper_capsule_bg(is_white_paper))
             .shadow(paper_capsule_shadow(is_white_paper))
+            .child(ai_btn)
+            .child(div().w(px(1.)).h(px(13.)).mx(px(2.5)).flex_none().bg(sep_bg))
             .child(
                 div()
                     .id("md-toolbar-row")
@@ -3002,6 +3144,9 @@ impl AppState {
                         .px_8()
                         .pt(px(22.))
                         .pb(px(10.))
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .child(
                             // The stock input frame is a 32px control with 8px of
                             // vertical padding and a 20px line box, which clips
@@ -3062,6 +3207,13 @@ impl AppState {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .text_color(rgb(0x232B36))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_ai_context_menu(ev.position, window, cx);
+                        }),
+                    )
                     .child(animated_sheet),
             )
             .vertical_scrollbar(&self.scroll);
@@ -3442,17 +3594,36 @@ impl AppState {
         let (card_w, anchor, open_above, content): (Pixels, Bounds<Pixels>, bool, Div) = match which
         {
             EditorPopover::MdMore => {
-                if vp.width >= px(1095.) {
+                if vp.width >= MD_TOOLBAR_NARROW_W {
                     return None;
                 }
                 let editor = self.editor.as_ref()?.clone();
                 let anchor = self.md_tip_bounds.borrow().get("md-more").copied()?;
-                let (kind, in_code_block, in_quote) = {
+                let (kind, in_code_block, in_quote, in_ordered, in_task) = {
                     let e = editor.read(cx);
                     let k = e.block_kind_at_caret();
-                    (k, k == Some(BlockKind::CodeBlock), e.model().in_blockquote())
+                    let (_, ord, task) = list_state(e.model());
+                    (
+                        k,
+                        k == Some(BlockKind::CodeBlock),
+                        e.model().in_blockquote(),
+                        ord,
+                        task,
+                    )
                 };
-                let items: [(&'static str, AssetIconName, bool, &'static str); 4] = [
+                let items: [(&'static str, AssetIconName, bool, &'static str); 6] = [
+                    (
+                        "md-more-ordered",
+                        AssetIconName::ListOrdered,
+                        in_ordered,
+                        shortcuts::MD_ORDERED,
+                    ),
+                    (
+                        "md-more-task",
+                        AssetIconName::ListChecks,
+                        in_task,
+                        shortcuts::MD_TASK,
+                    ),
                     ("md-more-quote", AssetIconName::TextQuote, in_quote, shortcuts::MD_QUOTE),
                     (
                         "md-more-codeblock",
@@ -3464,7 +3635,16 @@ impl AppState {
                     ("md-more-table", AssetIconName::Table, false, shortcuts::MD_TABLE),
                 ];
                 let mut list = v_flex().gap(px(2.));
-                for (id, icon, active, action) in items {
+                for (ix, (id, icon, active, action)) in items.into_iter().enumerate() {
+                    if ix == 2 {
+                        list = list.child(
+                            div()
+                                .w_full()
+                                .h(px(1.))
+                                .my(px(2.5))
+                                .bg(hsla(220. / 360., 0.20, 0.18, 0.06)),
+                        );
+                    }
                     let cmd = md_command(action, kind);
                     let enabled = cmd.is_some();
                     let label = shortcuts::action_def(action)
@@ -4010,6 +4190,1013 @@ impl AppState {
                     el.occlude().on_click(cx.listener(|this, _, window, cx| {
                         this.close_link_popover(true, window, cx);
                     }))
+                })
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// Floating popover anchored below the toolbar AI icon for expanding the
+    /// currently selected note text with live streaming preview.
+    fn render_ai_expand_popover(
+        &self,
+        progress: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let popover = self.ai_expand.as_ref()?;
+        let progress = progress.clamp(0., 1.);
+        let reduce_motion = cx.reduce_motion();
+        let vp = window.viewport_size();
+        let card_w = px(396.);
+        let configured = self.config.ai.is_configured();
+        let has_selection = !popover.selected_text.trim().is_empty();
+        let generating = popover.status == AiExpandStatus::Generating;
+        let has_output = !popover.output.trim().is_empty();
+        let show_preview =
+            generating || has_output || matches!(popover.status, AiExpandStatus::Error(_));
+        let capture_live = self.ai_expand_capture_is_current(cx);
+
+        // Anchor left-aligned to the leftmost AI button or right-click cursor,
+        // and reserve enough bottom room so expanded preview + action buttons
+        // never clip below short windows (e.g. 640px min height).
+        let left = popover
+            .anchor
+            .x
+            .min(vp.width - card_w - px(16.))
+            .max(px(16.));
+        let preview_max_h = (vp.height - px(340.)).max(px(130.)).min(px(230.));
+        let reserved_h = if show_preview {
+            preview_max_h + px(250.)
+        } else {
+            px(240.)
+        };
+        let base_top = (popover.anchor.y + px(8.))
+            .min(vp.height - reserved_h)
+            .max(TITLEBAR_H + px(6.));
+        let rel_top = base_top - TITLEBAR_H
+            + px(if reduce_motion {
+                0.
+            } else {
+                (1. - progress) * -5.
+            });
+
+        let model_badge = self.config.ai.model.trim();
+        let mut header_left = h_flex()
+            .items_center()
+            .gap(px(7.))
+            .child(
+                div()
+                    .size(px(22.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .bg(hsla(212. / 360., 0.72, 0.45, 0.11))
+                    .border_1()
+                    .border_color(hsla(212. / 360., 0.72, 0.45, 0.20))
+                    .child(if generating {
+                        spinning_icon(
+                            "ai-pop-spin",
+                            AssetIconName::RefreshCw,
+                            px(12.),
+                            rgb(ACCENT),
+                            reduce_motion,
+                        )
+                    } else {
+                        Icon::new(AssetIconName::Sparkles)
+                            .size(px(12.))
+                            .flex_none()
+                            .text_color(rgb(ACCENT))
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                Label::new("AI 扩写")
+                    .id("ai-popover-title")
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK_PRIMARY)),
+            );
+        if configured && !model_badge.is_empty() {
+            let short_model: String = if model_badge.chars().count() > 22 {
+                format!("{}…", model_badge.chars().take(21).collect::<String>())
+            } else {
+                model_badge.to_string()
+            };
+            header_left = header_left.child(
+                div()
+                    .h(px(19.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(9999.))
+                    .bg(rgb(SHELL_BG))
+                    .border_1()
+                    .border_color(group_border_color())
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(INK_SECONDARY))
+                    .child(short_model),
+            );
+        }
+
+        let mut card = v_flex()
+            .id("ai-expand-card")
+            .absolute()
+            .left(left)
+            .top(rel_top)
+            .w(card_w)
+            .p(px(14.))
+            .gap(px(10.))
+            .opacity(progress)
+            .rounded(px(15.))
+            .bg(rgb(0xFFFFFF))
+            .border_1()
+            .border_color(hsla(220. / 360., 0.20, 0.16, 0.10))
+            .shadow(modal_surface_shadow_faded(progress))
+            .when(self.ai_expand_open, |el| {
+                el.occlude().on_click(|_, _, cx| cx.stop_propagation())
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(header_left)
+                    .child(
+                        div()
+                            .id("ai-popover-close")
+                            .size(px(22.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_color(rgb(INK_MUTED))
+                            .hover(|s| s.bg(shell_hover()).text_color(rgb(INK_PRIMARY)))
+                            .active(|s| s.bg(shell_active()))
+                            .child(Icon::new(IconName::Close).size(px(12.)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_ai_expand_popover(true, window, cx);
+                            })),
+                    ),
+            );
+
+        if !configured {
+            card = card.child(
+                v_flex()
+                    .p(px(12.))
+                    .gap(px(10.))
+                    .rounded(px(11.))
+                    .bg(rgb(GROUP_BG))
+                    .border_1()
+                    .border_color(group_border_color())
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(rgb(INK_SECONDARY))
+                            .child("尚未配置 AI 模型服务商。请先在「设置 › AI」中填写 OpenAI 兼容 API 地址与模型名称，并用「测试模型」验证可用性。"),
+                    )
+                    .child(
+                        h_flex().justify_end().child(
+                            primary_pill("btn-ai-goto-settings", "前往 AI 设置")
+                                .h(px(28.))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_ai_settings(window, cx);
+                                })),
+                        ),
+                    ),
+            );
+        } else if !has_selection {
+            card = card.child(
+                h_flex()
+                    .p(px(12.))
+                    .gap(px(9.))
+                    .items_start()
+                    .rounded(px(11.))
+                    .bg(rgb(GROUP_BG))
+                    .border_1()
+                    .border_color(group_border_color())
+                    .child(
+                        Icon::new(AssetIconName::Info)
+                            .size(px(14.))
+                            .mt(px(2.))
+                            .flex_none()
+                            .text_color(rgb(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(rgb(INK_SECONDARY))
+                            .child("请先在便签正文中选中要扩写的文字，再点击工具栏 AI 图标开始扩写。"),
+                    ),
+            );
+        } else {
+            // Selection excerpt strip with subtle cobalt left bar.
+            let cleaned: String = popover
+                .selected_text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let char_count = popover.selected_text.chars().count();
+            let excerpt = if cleaned.chars().count() > 74 {
+                format!("{}…", cleaned.chars().take(73).collect::<String>())
+            } else {
+                cleaned
+            };
+
+            card = card.child(
+                h_flex()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .gap(px(8.))
+                    .items_stretch()
+                    .rounded(px(10.))
+                    .bg(rgb(GROUP_BG))
+                    .border_1()
+                    .border_color(group_border_color())
+                    .child(
+                        div()
+                            .w(px(2.5))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(rgb(ACCENT)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(INK_MUTED))
+                                    .child(format!("已选中 {char_count} 字")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.5))
+                                    .text_color(rgb(INK_SECONDARY))
+                                    .child(excerpt),
+                            ),
+                    ),
+            );
+
+            // Quick expansion mode pills (1-click instant start).
+            let mut mode_row = h_flex().gap(px(5.)).flex_wrap();
+            for &mode in ExpandMode::ALL {
+                let selected = popover.mode == mode;
+                let id = match mode {
+                    ExpandMode::Standard => "ai-mode-standard",
+                    ExpandMode::Detail => "ai-mode-detail",
+                    ExpandMode::Structured => "ai-mode-structured",
+                    ExpandMode::Polish => "ai-mode-polish",
+                };
+                mode_row = mode_row.child(
+                    div()
+                        .id(id)
+                        .h(px(25.))
+                        .px(px(9.5))
+                        .flex()
+                        .items_center()
+                        .rounded(px(9999.))
+                        .border_1()
+                        .border_color(if selected {
+                            hsla(212. / 360., 0.72, 0.45, 0.32)
+                        } else {
+                            field_border_color()
+                        })
+                        .bg(if selected {
+                            hsla(212. / 360., 0.72, 0.45, 0.10)
+                        } else {
+                            rgb(0xFFFFFF).into()
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(if selected { ACCENT } else { INK_SECONDARY }))
+                        .cursor_pointer()
+                        .role(Role::Button)
+                        .hover(move |s| {
+                            s.bg(if selected {
+                                hsla(212. / 360., 0.72, 0.45, 0.15)
+                            } else {
+                                rgb(0xF6F8FB).into()
+                            })
+                        })
+                        .active(|s| s.bg(rgb(0xEDF1F7)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_ai_expand(mode, window, cx);
+                        }))
+                        .child(mode.label()),
+                );
+            }
+            card = card.child(mode_row);
+
+            // Optional instruction field + primary Expand/Stop button.
+            if let Some(input) = &self.ai_expand_input {
+                let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                let active_mode = popover.mode;
+                card = card.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .id("ai-expand-instruction")
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(32.))
+                                .px(px(3.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(9.))
+                                .bg(rgb(0xFFFFFF))
+                                .border_1()
+                                .border_color(if focused {
+                                    rgb(ACCENT).into()
+                                } else {
+                                    field_border_color()
+                                })
+                                .shadow(if focused {
+                                    field_ring(ACCENT)
+                                } else {
+                                    ios_field_shadow()
+                                })
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .focus_bordered(false),
+                                    ),
+                                ),
+                        )
+                        .child(if generating {
+                            h_flex()
+                                .id("btn-ai-stop")
+                                .h(px(32.))
+                                .px(px(12.))
+                                .gap(px(5.))
+                                .flex_none()
+                                .items_center()
+                                .rounded(px(9999.))
+                                .bg(rgb(0xFDF2F3))
+                                .border_1()
+                                .border_color(hsla(358. / 360., 0.65, 0.54, 0.30))
+                                .cursor_pointer()
+                                .role(Role::Button)
+                                .hover(|s| s.bg(rgb(0xFCE5E7)))
+                                .active(|s| s.bg(rgb(0xF9D5D8)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_ai_expand(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(8.))
+                                        .rounded(px(2.))
+                                        .bg(rgb(ERROR_INK)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(ERROR_INK))
+                                        .child("停止"),
+                                )
+                                .into_any_element()
+                        } else {
+                            primary_pill("btn-ai-run", "扩写")
+                                .h(px(32.))
+                                .px(px(14.))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_ai_expand(active_mode, window, cx);
+                                }))
+                                .into_any_element()
+                        }),
+                );
+            }
+
+            // Streaming / Done / Error preview box.
+            if show_preview {
+                let mut preview = v_flex()
+                    .p(px(11.))
+                    .gap(px(7.))
+                    .rounded(px(11.))
+                    .bg(rgb(GROUP_BG))
+                    .border_1()
+                    .border_color(match &popover.status {
+                        AiExpandStatus::Error(_) => hsla(358. / 360., 0.65, 0.54, 0.28),
+                        _ => group_border_color(),
+                    });
+
+                match &popover.status {
+                    AiExpandStatus::Generating => {
+                        preview = preview.child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(spinning_icon(
+                                    "ai-stream-spin",
+                                    AssetIconName::RefreshCw,
+                                    px(11.),
+                                    rgb(ACCENT),
+                                    reduce_motion,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(ACCENT))
+                                        .child("正在生成扩写内容…"),
+                                ),
+                        );
+                    }
+                    AiExpandStatus::Done => {
+                        let out_chars = popover.output.trim().chars().count();
+                        preview = preview.child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    Icon::new(AssetIconName::CircleCheck)
+                                        .size(px(11.5))
+                                        .flex_none()
+                                        .text_color(rgb(0x2A8555)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0x2A8555))
+                                        .child(format!("扩写完成 · {out_chars} 字")),
+                                ),
+                        );
+                    }
+                    AiExpandStatus::Error(err) => {
+                        preview = preview.child(
+                            h_flex()
+                                .items_start()
+                                .gap(px(6.))
+                                .child(
+                                    Icon::new(AssetIconName::CircleAlert)
+                                        .size(px(12.5))
+                                        .mt(px(2.))
+                                        .flex_none()
+                                        .text_color(rgb(ERROR_INK)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .line_height(px(17.))
+                                        .text_color(rgb(ERROR_INK))
+                                        .child(err.clone()),
+                                ),
+                        );
+                    }
+                    AiExpandStatus::Ready => {}
+                }
+
+                if has_output {
+                    preview = preview.child(
+                        div()
+                            .id("ai-expand-output-scroll")
+                            .max_h(preview_max_h)
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.ai_expand_scroll)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(12.5))
+                                    .line_height(px(20.))
+                                    .text_color(rgb(INK_PRIMARY))
+                                    .child(popover.output.clone()),
+                            ),
+                    );
+                }
+
+                card = card.child(preview);
+            }
+
+            // Action footer once text is generated.
+            if !generating && has_output {
+                let active_mode = popover.mode;
+                let mut footer = h_flex()
+                    .pt(px(2.))
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        secondary_pill("btn-ai-copy", "复制", true)
+                            .h(px(28.))
+                            .px(px(10.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_ai_expand_output(cx);
+                            })),
+                    )
+                    .child(
+                        secondary_pill("btn-ai-regen", "重试", true)
+                            .h(px(28.))
+                            .px(px(10.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_ai_expand(active_mode, window, cx);
+                            })),
+                    )
+                    .child(div().flex_1());
+
+                if capture_live {
+                    footer = footer
+                        .child(
+                            secondary_pill("btn-ai-insert-below", "插入下方", true)
+                                .h(px(28.))
+                                .px(px(11.))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_ai_expand_insert_below(window, cx);
+                                })),
+                        )
+                        .child(
+                            primary_pill("btn-ai-replace", "替换原文")
+                                .h(px(28.))
+                                .px(px(12.))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_ai_expand_replace(window, cx);
+                                })),
+                        );
+                } else {
+                    footer = footer.child(
+                        primary_pill("btn-ai-insert-caret", "插入到光标处")
+                            .h(px(28.))
+                            .px(px(12.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_ai_expand_at_caret(window, cx);
+                            })),
+                    );
+                }
+                card = card.child(footer);
+            }
+        }
+
+        Some(
+            div()
+                .id("ai-expand-shield")
+                .absolute()
+                .top(TITLEBAR_H)
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .when(self.ai_expand_open, |el| {
+                    el.occlude().on_click(cx.listener(move |this, _, window, cx| {
+                        // Avoid discarding an active stream on accidental outer clicks;
+                        // explicit `×`, `停止`, or `Esc` still cancels immediately.
+                        if !generating {
+                            this.close_ai_expand_popover(true, window, cx);
+                        }
+                    }))
+                })
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// Bespoke snow-porcelain right-click AI context palette inside the note body.
+    fn render_ai_context_menu(
+        &self,
+        progress: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let editor = self.editor.as_ref()?;
+        let progress = progress.clamp(0., 1.);
+        let reduce_motion = cx.reduce_motion();
+        let vp = window.viewport_size();
+        let configured = self.config.ai.is_configured();
+
+        let selected_chars = {
+            let ed = editor.read(cx);
+            ed.selected_plain_text()
+                .or_else(|| ed.selected_markdown())
+                .map(|s| s.trim().chars().count())
+                .unwrap_or(0)
+        };
+        let has_selection = selected_chars > 0;
+
+        let card_w = px(248.);
+        let est_h = if has_selection && configured {
+            px(252.)
+        } else {
+            px(142.)
+        };
+        let anchor = self.ai_menu_anchor;
+        let left = anchor.x.min(vp.width - card_w - px(14.)).max(px(14.));
+        let base_top = (anchor.y + px(4.))
+            .min(vp.height - est_h - px(12.))
+            .max(TITLEBAR_H + px(6.));
+        let rel_top = base_top - TITLEBAR_H
+            + px(if reduce_motion {
+                0.
+            } else {
+                (1. - progress) * -4.
+            });
+
+        let divider = || {
+            div()
+                .w_full()
+                .h(px(1.))
+                .my(px(3.5))
+                .bg(hsla(220. / 360., 0.20, 0.18, 0.06))
+        };
+
+        let badge_text = if has_selection {
+            format!("已选 {selected_chars} 字")
+        } else {
+            "未选文本".to_string()
+        };
+
+        let header = h_flex()
+            .px(px(8.))
+            .pt(px(5.))
+            .pb(px(3.))
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .size(px(19.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.5))
+                            .bg(hsla(212. / 360., 0.72, 0.45, 0.11))
+                            .border_1()
+                            .border_color(hsla(212. / 360., 0.72, 0.45, 0.20))
+                            .child(
+                                Icon::new(AssetIconName::Sparkles)
+                                    .size(px(11.))
+                                    .text_color(rgb(ACCENT)),
+                            ),
+                    )
+                    .child(
+                        Label::new("AI 写作扩写")
+                            .id("ai-ctx-header-title")
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK_PRIMARY)),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(18.))
+                    .px(px(6.5))
+                    .flex()
+                    .items_center()
+                    .rounded(px(9999.))
+                    .bg(if has_selection {
+                        hsla(212. / 360., 0.72, 0.45, 0.10)
+                    } else {
+                        rgb(0xF3F5F8).into()
+                    })
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if has_selection { ACCENT } else { INK_MUTED }))
+                    .child(badge_text),
+            );
+
+        let mut card = v_flex()
+            .id("ai-context-menu-card")
+            .absolute()
+            .left(left)
+            .top(rel_top)
+            .w(card_w)
+            .p(px(6.))
+            .opacity(progress)
+            .rounded(px(14.))
+            .bg(rgb(0xFFFFFF))
+            .border_1()
+            .border_color(hsla(220. / 360., 0.20, 0.16, 0.105))
+            .shadow(modal_surface_shadow_faded(progress))
+            .when(self.ai_menu_open, |el| {
+                el.occlude().on_click(|_, _, cx| cx.stop_propagation())
+            })
+            .child(header)
+            .child(divider());
+
+        if !has_selection {
+            card = card
+                .child(
+                    h_flex()
+                        .mx(px(2.))
+                        .my(px(2.))
+                        .px(px(9.))
+                        .py(px(8.))
+                        .gap(px(7.))
+                        .items_start()
+                        .rounded(px(9.))
+                        .bg(rgb(GROUP_BG))
+                        .border_1()
+                        .border_color(group_border_color())
+                        .child(
+                            Icon::new(AssetIconName::Info)
+                                .size(px(12.5))
+                                .mt(px(2.))
+                                .flex_none()
+                                .text_color(rgb(ACCENT)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .line_height(px(16.5))
+                                .text_color(rgb(INK_SECONDARY))
+                                .child("先在正文中拖选一段文字，再右键即可一键扩写或润色。"),
+                        ),
+                )
+                .child(divider())
+                .child(
+                    h_flex()
+                        .id("ai-ctx-open-settings-empty")
+                        .group("ai-ctx-open-settings-empty")
+                        .h(px(31.))
+                        .px(px(8.5))
+                        .gap(px(7.5))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(8.5))
+                        .cursor_pointer()
+                        .role(Role::Button)
+                        .hover(|s| s.bg(rgb(0xF5F8FC)))
+                        .active(|s| s.bg(rgb(0xEAF0F8)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_ai_settings(window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(7.5))
+                                .child(
+                                    Icon::new(AssetIconName::Settings)
+                                        .size(px(13.))
+                                        .text_color(rgb(INK_SECONDARY)),
+                                )
+                                .child(
+                                    Label::new("打开 AI 设置…")
+                                        .id("ai-ctx-settings-lbl")
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(INK_PRIMARY)),
+                                ),
+                        )
+                        .child(
+                            Icon::new(AssetIconName::ChevronDown)
+                                .size(px(11.5))
+                                .rotate(percentage(0.75))
+                                .text_color(rgb(INK_MUTED)),
+                        ),
+                );
+        } else if !configured {
+            card = card.child(
+                v_flex()
+                    .mx(px(2.))
+                    .my(px(2.))
+                    .p(px(9.5))
+                    .gap(px(8.))
+                    .rounded(px(9.5))
+                    .bg(rgb(GROUP_BG))
+                    .border_1()
+                    .border_color(group_border_color())
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(16.5))
+                            .text_color(rgb(INK_SECONDARY))
+                            .child("尚未配置 OpenAI 兼容模型，配置后即可右键一键流式扩写。"),
+                    )
+                    .child(
+                        h_flex().justify_end().child(
+                            primary_pill("ai-ctx-goto-settings", "前往 AI 设置")
+                                .h(px(27.))
+                                .px(px(12.))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_ai_settings(window, cx);
+                                })),
+                        ),
+                    ),
+            );
+        } else {
+            let presets: [(
+                &'static str,
+                ExpandMode,
+                AssetIconName,
+                &'static str,
+            ); 4] = [
+                (
+                    "ai-ctx-standard",
+                    ExpandMode::Standard,
+                    AssetIconName::Sparkles,
+                    "自然展开，补全上下文语境",
+                ),
+                (
+                    "ai-ctx-detail",
+                    ExpandMode::Detail,
+                    AssetIconName::Pilcrow,
+                    "充实具体细节、背景与论据",
+                ),
+                (
+                    "ai-ctx-structured",
+                    ExpandMode::Structured,
+                    AssetIconName::ListChecks,
+                    "梳理层次逻辑，分点清晰呈现",
+                ),
+                (
+                    "ai-ctx-polish",
+                    ExpandMode::Polish,
+                    AssetIconName::Highlighter,
+                    "优化字句措辞，增强表达质感",
+                ),
+            ];
+
+            let mut list = v_flex().gap(px(2.));
+            for (id, mode, icon, desc) in presets {
+                let pop_anchor = point(anchor.x, anchor.y + px(4.));
+                list = list.child(
+                    h_flex()
+                        .id(id)
+                        .group(id)
+                        .px(px(7.5))
+                        .py(px(6.))
+                        .gap(px(8.5))
+                        .items_center()
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .role(Role::Button)
+                        .hover(|s| s.bg(rgb(0xF4F7FC)))
+                        .active(|s| s.bg(rgb(0xE9EFF8)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_ai_expand_popover_at(
+                                Some(pop_anchor),
+                                Some(mode),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .size(px(26.))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(7.5))
+                                .bg(rgb(0xF4F6FA))
+                                .border_1()
+                                .border_color(hsla(220. / 360., 0.20, 0.18, 0.06))
+                                .group_hover(id, |s| {
+                                    s.bg(hsla(212. / 360., 0.72, 0.45, 0.12))
+                                        .border_color(hsla(212. / 360., 0.72, 0.45, 0.22))
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(rgb(INK_SECONDARY))
+                                        .group_hover(id, |s| s.text_color(rgb(ACCENT)))
+                                        .child(Icon::new(icon).size(px(13.))),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(INK_PRIMARY))
+                                        .group_hover(id, |s| s.text_color(rgb(ACCENT)))
+                                        .child(mode.label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(INK_MUTED))
+                                        .child(desc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(0xB4BCC9))
+                                .group_hover(id, |s| s.text_color(rgb(ACCENT)))
+                                .child(
+                                    Icon::new(AssetIconName::ChevronDown)
+                                        .size(px(11.5))
+                                        .rotate(percentage(0.75)),
+                                ),
+                        ),
+                );
+            }
+
+            let shortcut_keys = self.keymap.label(shortcuts::AI_EXPAND);
+            let custom_anchor = point(anchor.x, anchor.y + px(4.));
+            card = card
+                .child(list)
+                .child(divider())
+                .child(
+                    h_flex()
+                        .id("ai-ctx-custom")
+                        .group("ai-ctx-custom")
+                        .h(px(31.))
+                        .px(px(8.5))
+                        .gap(px(7.5))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(8.5))
+                        .cursor_pointer()
+                        .role(Role::Button)
+                        .hover(|s| s.bg(rgb(0xF4F7FC)))
+                        .active(|s| s.bg(rgb(0xE9EFF8)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_ai_expand_popover_at(Some(custom_anchor), None, window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(7.5))
+                                .child(
+                                    div()
+                                        .text_color(rgb(INK_SECONDARY))
+                                        .group_hover("ai-ctx-custom", |s| s.text_color(rgb(ACCENT)))
+                                        .child(Icon::new(AssetIconName::TextQuote).size(px(12.5))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(INK_PRIMARY))
+                                        .child("自定义扩写要求…"),
+                                ),
+                        )
+                        .when_some(shortcut_keys, |el, keys| {
+                            el.child(
+                                div()
+                                    .px(px(5.5))
+                                    .py(px(1.5))
+                                    .rounded(px(4.5))
+                                    .bg(rgb(0xF3F5F8))
+                                    .border_1()
+                                    .border_color(hsla(220. / 360., 0.20, 0.18, 0.08))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(INK_MUTED))
+                                    .child(keys),
+                            )
+                        }),
+                );
+        }
+
+        Some(
+            div()
+                .id("ai-context-menu-shield")
+                .absolute()
+                .top(TITLEBAR_H)
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .when(self.ai_menu_open, |el| {
+                    el.occlude().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_ai_context_menu(cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            // Re-anchor smoothly when right-clicking again elsewhere!
+                            this.open_ai_context_menu(point(ev.position.x, ev.position.y), window, cx);
+                        }),
+                    )
                 })
                 .child(card)
                 .into_any_element(),

@@ -185,6 +185,118 @@ impl BlockEditorModel {
         Ok(())
     }
 
+    /// True when the current selection spans non-empty text (not a collapsed caret).
+    pub fn has_non_empty_selection(&self) -> bool {
+        !self.selection.is_collapsed()
+    }
+
+    /// Selected content serialized as canonical Markdown, or `None` when the
+    /// selection is empty/collapsed.
+    pub fn selected_markdown(&self) -> Option<String> {
+        let range = self.doc.resolve_selection(&self.selection).ok()?;
+        if range.is_collapsed() {
+            return None;
+        }
+        super::slice::selection_markdown(&self.doc, range)
+    }
+
+    /// Selected content serialized as plain text, or `None` when collapsed.
+    pub fn selected_plain_text(&self) -> Option<String> {
+        let range = self.doc.resolve_selection(&self.selection).ok()?;
+        if range.is_collapsed() {
+            return None;
+        }
+        super::slice::selection_plain_text(&self.doc, range)
+    }
+
+    /// Replace a captured range with Markdown (blocks or inline marks), as one
+    /// undoable transaction.
+    pub fn replace_captured_markdown(
+        &mut self,
+        capture: &mut CapturedRange,
+        markdown: &str,
+    ) -> Result<(), CapturedRangeError> {
+        if !self.is_capture_current(capture) {
+            return Err(CapturedRangeError::Stale);
+        }
+        let range = self
+            .doc
+            .resolve_selection(&capture.range)
+            .map_err(|_| CapturedRangeError::InvalidRange)?;
+        let before = self.selection.clone();
+        self.selection = capture.range.clone();
+        self.break_coalescing();
+        let res = self.apply_markdown_at_selection(markdown);
+        if let Err(error) = res {
+            self.selection = before;
+            return Err(CapturedRangeError::Edit(error));
+        }
+        let head = self.caret().unwrap_or(range.start);
+        *capture = self.capture(BlockSelection::Text {
+            anchor: range.start,
+            head,
+        });
+        Ok(())
+    }
+
+    /// Keep the captured text intact and insert Markdown right below/after it
+    /// in a new paragraph, as one undoable transaction.
+    pub fn insert_after_captured_markdown(
+        &mut self,
+        capture: &mut CapturedRange,
+        markdown: &str,
+    ) -> Result<(), CapturedRangeError> {
+        if !self.is_capture_current(capture) {
+            return Err(CapturedRangeError::Stale);
+        }
+        let range = self
+            .doc
+            .resolve_selection(&capture.range)
+            .map_err(|_| CapturedRangeError::InvalidRange)?;
+        let before = self.selection.clone();
+        self.selection = BlockSelection::caret(range.end);
+        self.break_coalescing();
+        self.history.begin_transaction();
+        let res = (|| {
+            let split_ok = self.split_block();
+            if split_ok.is_err() {
+                // Inside a table cell or code block where paragraph breaks are
+                // disallowed, separate with a newline instead.
+                self.insert_text("\n", EditOrigin::Api)?;
+            }
+            self.apply_markdown_at_selection(markdown)
+        })();
+        self.history.commit_transaction();
+        if let Err(error) = res {
+            self.selection = before;
+            return Err(CapturedRangeError::Edit(error));
+        }
+        let head = self.caret().unwrap_or(range.end);
+        *capture = self.capture(BlockSelection::caret(head));
+        Ok(())
+    }
+
+    /// Insert Markdown at the current caret/selection in one undoable step.
+    pub fn insert_markdown_at_caret(&mut self, markdown: &str) -> Result<(), CommandError> {
+        self.break_coalescing();
+        self.apply_markdown_at_selection(markdown)
+    }
+
+    fn apply_markdown_at_selection(&mut self, markdown: &str) -> Result<(), CommandError> {
+        let normalized = markdown.replace("\r\n", "\n");
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if self.paste_blocks_markdown(trimmed)? {
+            return Ok(());
+        }
+        if self.paste_inline_markdown(trimmed)? {
+            return Ok(());
+        }
+        self.insert_text(trimmed, EditOrigin::Api)
+    }
+
     /// Invalidate outstanding host captures without changing document/source.
     /// Hosts call this when the external owner (session/window/request) changes.
     pub fn invalidate_captures(&mut self) {

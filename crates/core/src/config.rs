@@ -20,8 +20,61 @@ pub const MAX_SYNC_DELAY_MS: u64 = 600_000;
 pub const PULL_INTERVAL_VISIBLE: Duration = Duration::from_secs(300);
 pub const PULL_INTERVAL_TRAY: Duration = Duration::from_secs(600);
 
+/// Default local TCP port for the built-in MCP server (`127.0.0.1`).
+pub const DEFAULT_MCP_PORT: u16 = 27124;
+pub const MIN_MCP_PORT: u16 = 1024;
+pub const MAX_MCP_PORT: u16 = 65535;
+
+/// Default OpenAI-compatible API base URL shown as placeholder.
+pub const DEFAULT_AI_BASE_URL: &str = "https://api.openai.com/v1";
+
 fn default_true() -> bool {
     true
+}
+
+fn default_mcp_port() -> u16 {
+    DEFAULT_MCP_PORT
+}
+
+fn lenient_mcp_port<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|p| (MIN_MCP_PORT..=MAX_MCP_PORT).contains(p))
+        .unwrap_or(DEFAULT_MCP_PORT))
+}
+
+/// Why a typed MCP port was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpPortError {
+    Empty,
+    NotANumber,
+    OutOfRange,
+}
+
+/// Parse an MCP port as typed in settings (`1024` – `65535`).
+pub fn parse_mcp_port(text: &str) -> Result<u16, McpPortError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(McpPortError::Empty);
+    }
+    if !text.chars().all(|c| c.is_ascii_digit()) {
+        return Err(McpPortError::NotANumber);
+    }
+    let port = text.parse::<u16>().map_err(|_| McpPortError::OutOfRange)?;
+    if !(MIN_MCP_PORT..=MAX_MCP_PORT).contains(&port) {
+        return Err(McpPortError::OutOfRange);
+    }
+    Ok(port)
+}
+
+/// Generate a fresh random bearer token for the local MCP server.
+pub fn generate_mcp_token() -> String {
+    format!("sn_{}", uuid::Uuid::new_v4().simple())
 }
 
 fn default_sync_delay_ms() -> u64 {
@@ -171,6 +224,104 @@ impl Default for WebDavConfig {
     }
 }
 
+/// Custom OpenAI-compatible model configuration for in-note AI expansion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiConfig {
+    /// OpenAI-compatible API base URL, e.g. `https://api.openai.com/v1`.
+    #[serde(default)]
+    pub base_url: String,
+    /// Optional API key (local servers like Ollama may leave this empty).
+    #[serde(default)]
+    pub api_key: String,
+    /// Model identifier sent in `chat/completions`.
+    #[serde(default)]
+    pub model: String,
+    /// Optional proxy (`http://...` or `socks5://...`); empty connects directly.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy: String,
+    /// Optional custom system prompt for text expansion; empty uses built-in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expand_prompt: String,
+}
+
+impl AiConfig {
+    /// Enough settings to call a custom OpenAI-compatible model.
+    /// `api_key` may be empty for local servers (Ollama, LM Studio, vLLM).
+    pub fn is_configured(&self) -> bool {
+        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+}
+
+/// Built-in local Streamable HTTP MCP server configuration for external agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpConfig {
+    /// Whether the local MCP HTTP server runs while the app is open.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Loopback port on `127.0.0.1` (`1024..=65535`).
+    #[serde(default = "default_mcp_port", deserialize_with = "lenient_mcp_port")]
+    pub port: u16,
+    /// Optional Bearer token required in `Authorization: Bearer <token>`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    /// Whether external agents are allowed to call `delete_note`.
+    #[serde(default = "default_true")]
+    pub allow_delete: bool,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_MCP_PORT,
+            token: String::new(),
+            allow_delete: true,
+        }
+    }
+}
+
+impl McpConfig {
+    pub fn resolved_port(&self) -> u16 {
+        if (MIN_MCP_PORT..=MAX_MCP_PORT).contains(&self.port) {
+            self.port
+        } else {
+            DEFAULT_MCP_PORT
+        }
+    }
+
+    pub fn endpoint_url(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.resolved_port())
+    }
+
+    /// Standard MCP Streamable HTTP JSON snippet ready to paste into clients.
+    pub fn client_config_json(&self) -> String {
+        let url = self.endpoint_url();
+        let entry = if self.token.trim().is_empty() {
+            serde_json::json!({
+                "mcpServers": {
+                    "stickynotes": {
+                        "type": "http",
+                        "url": url
+                    }
+                }
+            })
+        } else {
+            serde_json::json!({
+                "mcpServers": {
+                    "stickynotes": {
+                        "type": "http",
+                        "url": url,
+                        "headers": {
+                            "Authorization": format!("Bearer {}", self.token.trim())
+                        }
+                    }
+                }
+            })
+        };
+        serde_json::to_string_pretty(&entry).unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// WebDAV sync: debounced upload after edits + periodic background pull.
@@ -178,6 +329,12 @@ pub struct AppConfig {
     pub webdav_auto: bool,
     #[serde(default)]
     pub webdav: WebDavConfig,
+    /// Custom OpenAI-compatible AI provider settings.
+    #[serde(default, deserialize_with = "lenient")]
+    pub ai: AiConfig,
+    /// Local MCP server settings for external agents.
+    #[serde(default, deserialize_with = "lenient")]
+    pub mcp: McpConfig,
     /// Folder that holds the note database (`stickynotes.db`). `None` keeps
     /// it in the default app-data folder, next to this config file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +375,8 @@ impl Default for AppConfig {
         Self {
             webdav_auto: true,
             webdav: WebDavConfig::default(),
+            ai: AiConfig::default(),
+            mcp: McpConfig::default(),
             data_dir: None,
             legacy_migrated: false,
             sync_delay_ms: DEFAULT_SYNC_DELAY_MS,
@@ -505,5 +664,56 @@ mod tests {
         for text in ["0.5", "1", "2.5", "59.9", "600"] {
             assert_eq!(format_sync_delay_secs(parse_sync_delay_secs(text).unwrap()), text);
         }
+    }
+
+    #[test]
+    fn ai_and_mcp_settings_default_and_round_trip() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.ai.is_configured());
+        assert!(!cfg.mcp.enabled);
+        assert_eq!(cfg.mcp.port, DEFAULT_MCP_PORT);
+        assert!(cfg.mcp.allow_delete);
+        assert_eq!(cfg.mcp.endpoint_url(), "http://127.0.0.1:27124/mcp");
+
+        let mut cfg = AppConfig::default();
+        cfg.ai.base_url = "https://api.example.com/v1".into();
+        cfg.ai.api_key = "sk-test".into();
+        cfg.ai.model = "gpt-4o-mini".into();
+        cfg.ai.proxy = "http://127.0.0.1:7890".into();
+        cfg.mcp.enabled = true;
+        cfg.mcp.port = 28000;
+        cfg.mcp.token = "sn_secret".into();
+        cfg.mcp.allow_delete = false;
+
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.ai, cfg.ai);
+        assert_eq!(back.mcp, cfg.mcp);
+        assert!(back.ai.is_configured());
+        assert!(back.mcp.client_config_json().contains("Bearer sn_secret"));
+    }
+
+    #[test]
+    fn malformed_ai_or_mcp_does_not_cost_webdav_account() {
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{"webdav":{"url":"https://dav.example/","username":"u","password":"p"},
+                "ai":"broken","mcp":{"enabled":true,"port":80}}"#,
+        )
+        .unwrap();
+        assert!(cfg.webdav_configured());
+        assert!(!cfg.ai.is_configured());
+        assert!(cfg.mcp.enabled);
+        assert_eq!(cfg.mcp.port, DEFAULT_MCP_PORT);
+    }
+
+    #[test]
+    fn mcp_port_validation() {
+        assert_eq!(parse_mcp_port("27124"), Ok(27124));
+        assert_eq!(parse_mcp_port(" 1024 "), Ok(1024));
+        assert_eq!(parse_mcp_port("65535"), Ok(65535));
+        assert_eq!(parse_mcp_port(""), Err(McpPortError::Empty));
+        assert_eq!(parse_mcp_port("abc"), Err(McpPortError::NotANumber));
+        assert_eq!(parse_mcp_port("80"), Err(McpPortError::OutOfRange));
+        assert_eq!(parse_mcp_port("70000"), Err(McpPortError::OutOfRange));
     }
 }
