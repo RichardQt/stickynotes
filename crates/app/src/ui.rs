@@ -1,5 +1,5 @@
 use crate::settings_ui::{field_ring, ACCENT, DANGER, ERROR_INK};
-use crate::state::{md_command, AppState, MdTip, SyncStatus, ThemeSpec, THEMES};
+use crate::state::{md_command, AppState, EditorPopover, MdTip, SyncStatus, ThemeSpec, THEMES};
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::animation::{cubic_bezier, ease_out_cubic};
 use gpui_kit::base::{
@@ -9,6 +9,7 @@ use gpui_kit::base::{
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -365,7 +366,7 @@ fn tooltip_surface_shadow_faded(t: f32) -> Vec<BoxShadow> {
 
 /// The focus ring for keyboard navigation: 2px of accent around the control,
 /// no transition (a ring that fades in is a ring the keyboard user waits for).
-fn focus_ring() -> Vec<BoxShadow> {
+pub(crate) fn focus_ring() -> Vec<BoxShadow> {
     vec![BoxShadow {
         inset: false,
         color: hsla(212. / 360., 0.72, 0.45, 0.55),
@@ -474,6 +475,28 @@ impl Render for AppState {
             .then(|| self.render_link_popover(link_presence.progress, window, cx))
             .flatten();
 
+        if let Some(pop) = self.editor_popover {
+            self.editor_popover_last = Some(pop);
+        }
+        let editor_pop_transition = if self.editor_popover.is_some() {
+            Transition::new(Duration::from_millis(160)).ease(cubic_bezier(0.16, 1.0, 0.3, 1.0))
+        } else {
+            Transition::new(Duration::from_millis(110)).ease(ease_out_cubic)
+        };
+        let editor_pop_presence = Presence::new("editor-popover", self.editor_popover.is_some())
+            .transition(editor_pop_transition)
+            .sample(window, cx);
+        let editor_popover = editor_pop_presence
+            .should_render()
+            .then(|| {
+                self.editor_popover
+                    .or(self.editor_popover_last)
+                    .and_then(|which| {
+                        self.render_editor_popover(which, editor_pop_presence.progress, window, cx)
+                    })
+            })
+            .flatten();
+
         let settings_transition = if self.show_settings {
             Transition::new(Duration::from_millis(245)).ease(cubic_bezier(0.16, 1.0, 0.3, 1.0))
         } else {
@@ -547,6 +570,7 @@ impl Render for AppState {
             // Hover hint for the markdown bar, painted last so it floats over
             // the title below the toolbar.
             .when_some(tip_overlay, |el, overlay| el.child(overlay))
+            .when_some(editor_popover, |el, popover| el.child(popover))
             .when_some(link_popover, |el, popover| el.child(popover))
             .when_some(settings_modal, |el, modal| el.child(modal))
             .when_some(confirm_modal, |el, modal| el.child(modal))
@@ -688,8 +712,24 @@ fn md_tb_icon(
         })
 }
 
-/// Tahoe solid-surface hint shown under a markdown toolbar button, with smooth
-/// enter/exit fade and spring horizontal glide across neighboring buttons.
+/// Conservative width estimate for a dark tooltip pill so it can be centered
+/// over its trigger and clamped inside the window viewport.
+fn estimate_tip_width(label: &str, keys: Option<&str>) -> f32 {
+    let measure = |text: &str, cjk: f32, ascii: f32| -> f32 {
+        text.chars()
+            .map(|c| if c.is_ascii() { ascii } else { cjk })
+            .sum::<f32>()
+    };
+    let mut w = 22. + measure(label, 12.0, 6.8);
+    if let Some(k) = keys {
+        w += 6. + 10. + measure(k, 10.8, 6.4);
+    }
+    w
+}
+
+/// Tahoe solid-surface hint shown under (or above) a button, with smooth
+/// enter/exit fade, spring horizontal glide across neighboring buttons, and
+/// viewport clamping so edge buttons never clip their label.
 fn md_tip_overlay(
     tip: MdTip,
     keys: Option<String>,
@@ -697,9 +737,13 @@ fn md_tip_overlay(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
+    let vp = window.viewport_size();
+    let est_w = estimate_tip_width(tip.label, keys.as_deref());
+    let max_left = (vp.width.as_f32() - est_w - 10.).max(10.);
+    let target_x = (tip.x.as_f32() - est_w * 0.5).clamp(10., max_left);
     let x = spring(
         "md-tip-x",
-        tip.x.as_f32(),
+        target_x,
         Spring::new(Duration::from_millis(170))
             .with_damping(0.86)
             .with_epsilon(0.15)
@@ -708,11 +752,16 @@ fn md_tip_overlay(
         cx,
     );
     let progress = progress.clamp(0., 1.);
+    let top = if tip.above {
+        (tip.y - px(32.) + px((1. - progress) * 3.)).max(TITLEBAR_H + px(4.))
+    } else {
+        tip.y + px(6. - (1. - progress) * 3.)
+    };
 
     h_flex()
         .absolute()
         .left(px(x))
-        .top(tip.y + px(6. - (1. - progress) * 3.))
+        .top(top)
         .opacity(progress)
         .items_center()
         .gap(px(6.))
@@ -865,9 +914,13 @@ impl AppState {
     // =========================================================================
     fn render_titlebar(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let maximized = window.is_maximized();
+        let active = window.is_window_active();
+        let chrome_opacity = if active { 1.0 } else { 0.62 };
+
         h_flex()
             .id("app-titlebar")
             .w_full()
@@ -887,6 +940,7 @@ impl AppState {
                     .pl(px(13.))
                     .items_center()
                     .gap_1p5()
+                    .opacity(chrome_opacity)
                     .window_control_area(WindowControlArea::Drag)
                     .child(app_logo(px(18.)))
                     .child(
@@ -900,6 +954,7 @@ impl AppState {
                 h_flex()
                     .items_center()
                     .flex_none()
+                    .opacity(chrome_opacity)
                     .child(titlebar_control(
                         "tb-min",
                         WindowControlArea::Min,
@@ -909,7 +964,11 @@ impl AppState {
                     .child(titlebar_control(
                         "tb-max",
                         WindowControlArea::Max,
-                        IconName::WindowMaximize,
+                        if maximized {
+                            IconName::WindowRestore
+                        } else {
+                            IconName::WindowMaximize
+                        },
                         false,
                     ))
                     .child(titlebar_control(
@@ -1595,11 +1654,19 @@ impl AppState {
             .child(new_button)
             .child(
                 v_flex()
-                    .id("sidebar-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(nav_rows),
+                    .child(
+                        v_flex()
+                            .id("sidebar-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sidebar_scroll)
+                            .child(nav_rows),
+                    )
+                    .vertical_scrollbar(&self.sidebar_scroll),
             )
             .child(footer_status)
     }
@@ -1771,8 +1838,9 @@ impl AppState {
                                         id,
                                         label,
                                         action: "",
-                                        x: b.left(),
+                                        x: b.center().x,
                                         y: b.bottom(),
+                                        above: false,
                                         glide: false,
                                     });
                                     this.md_tip_closed_at = None;
@@ -1890,52 +1958,54 @@ impl AppState {
         let mut card_list = v_flex().px(px(10.)).pt_0p5().pb_3().gap(px(6.));
         if notes.is_empty() {
             // The empty canvas on the right is the primary empty state, with
-            // the one "新建便签" action. The list only says quietly that there
-            // is nothing here; a second instruction and CTA would compete
-            // with the one on the canvas.
-            let (empty_icon, empty_title, empty_hint) = if filtering {
-                (
-                    IconName::Search,
-                    "没有匹配的便签",
-                    Some("试试其他关键词或清除筛选条件"),
-                )
-            } else {
-                (IconName::Inbox, "还没有便签", None)
-            };
-            let empty_state = v_flex()
-                .py_12()
-                .px_4()
-                .relative()
-                .items_center()
-                .justify_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .size(px(40.))
-                        .rounded(px(12.))
-                        .bg(rgb(0xF4F6FA))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(empty_icon)
-                                .size(px(17.))
-                                .text_color(rgb(INK_MUTED)),
-                        ),
-                )
-                .child(
-                    Label::new(empty_title)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(INK_SECONDARY)),
-                )
-                .when_some(empty_hint, |el, hint| {
-                    el.child(
-                        Label::new(hint)
+            // the one "新建便签" action. When there is no active filter, keep
+            // the list column extra quiet so two big icon boxes don't compete.
+            let empty_state = if filtering {
+                v_flex()
+                    .py_12()
+                    .px_4()
+                    .relative()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .rounded(px(12.))
+                            .bg(rgb(0xF4F6FA))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(17.))
+                                    .text_color(rgb(INK_MUTED)),
+                            ),
+                    )
+                    .child(
+                        Label::new("没有匹配的便签")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(INK_SECONDARY)),
+                    )
+                    .child(
+                        Label::new("试试其他关键词或清除筛选条件")
                             .text_size(px(11.5))
                             .text_color(rgb(INK_MUTED)),
                     )
-                });
+            } else {
+                v_flex()
+                    .py_12()
+                    .px_4()
+                    .relative()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Label::new("还没有便签")
+                            .text_size(px(12.))
+                            .text_color(rgb(INK_MUTED)),
+                    )
+            };
             card_list = if reduce_motion {
                 card_list.child(empty_state)
             } else {
@@ -1947,7 +2017,58 @@ impl AppState {
                 ))
             };
         } else {
+            let has_pinned = notes.iter().any(|n| self.is_pinned(&n.id));
+            let has_unpinned = notes.iter().any(|n| !self.is_pinned(&n.id));
+            let show_pin_sections = has_pinned && has_unpinned;
+            let mut in_unpinned = false;
             for (i, note) in notes.iter().enumerate() {
+                let pinned = self.is_pinned(&note.id);
+                if show_pin_sections && i == 0 && pinned {
+                    card_list = card_list.child(
+                        h_flex()
+                            .px(px(4.))
+                            .pt(px(2.))
+                            .pb(px(1.))
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                Icon::new(AssetIconName::Pin)
+                                    .size(px(10.))
+                                    .flex_none()
+                                    .text_color(rgb(0x5B7A9D)),
+                            )
+                            .child(
+                                Label::new("置顶")
+                                    .id("list-section-pinned")
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(INK_MUTED)),
+                            ),
+                    );
+                } else if show_pin_sections && !pinned && !in_unpinned {
+                    in_unpinned = true;
+                    card_list = card_list.child(
+                        h_flex()
+                            .px(px(4.))
+                            .pt(px(6.))
+                            .pb(px(1.))
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Label::new("其他")
+                                    .id("list-section-other")
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(INK_MUTED)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(1.))
+                                    .bg(hsla(220. / 360., 0.20, 0.18, 0.065)),
+                            ),
+                    );
+                }
                 card_list = card_list.child(self.render_note_card(i, note, window, cx));
             }
         }
@@ -1968,11 +2089,19 @@ impl AppState {
             .child(subheader)
             .child(
                 v_flex()
-                    .id("cards-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(card_list),
+                    .child(
+                        v_flex()
+                            .id("cards-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.cards_scroll)
+                            .child(card_list),
+                    )
+                    .vertical_scrollbar(&self.cards_scroll),
             )
     }
 
@@ -2264,18 +2393,29 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_white_paper = theme.name == "White";
-        let md_strip = self.render_md_toolbar(editor, is_white_paper, window, cx);
-        let palette = self.render_palette_capsule(theme, window, cx);
+        let narrow = window.viewport_size().width < px(1095.);
+        let md_strip = self.render_md_toolbar(editor, is_white_paper, narrow, window, cx);
+        let palette = self.render_palette_capsule(theme, narrow, window, cx);
+        let scrolled = self.scroll.offset().y < px(-2.);
+        let scrolled_t = transition(
+            "editor-header-scrolled",
+            if scrolled { 1.0_f32 } else { 0.0_f32 },
+            Transition::new(Duration::from_millis(140)),
+            window,
+            cx,
+        );
 
         h_flex()
             .id("canvas-toolbar")
             .w_full()
             .h(px(46.))
             .flex_none()
-            .px_4()
-            .gap_2p5()
+            .px(px(if narrow { 11. } else { 16. }))
+            .gap(px(if narrow { 7. } else { 10. }))
             .items_center()
             .justify_between()
+            .border_b_1()
+            .border_color(ink(0.055 * scrolled_t))
             .child(md_strip)
             .child(palette)
     }
@@ -2287,12 +2427,10 @@ impl AppState {
         &self,
         editor: &Entity<BlockEditorState>,
         is_white_paper: bool,
+        narrow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Below this width the full row no longer fits beside the palette
-        // capsule (measured against the 412 px full bar + 141 px palette).
-        let narrow = window.viewport_size().width < px(1095.);
         let (
             kind,
             in_code_block,
@@ -2363,8 +2501,9 @@ impl AppState {
                                 id,
                                 label,
                                 action,
-                                x: b.left(),
+                                x: b.center().x,
                                 y: b.bottom(),
+                                above: false,
                                 glide: true,
                             });
                             cx.notify();
@@ -2384,8 +2523,9 @@ impl AppState {
                                     id,
                                     label,
                                     action,
-                                    x: b.left(),
+                                    x: b.center().x,
                                     y: b.bottom(),
+                                    above: false,
                                     glide: false,
                                 });
                                 cx.notify();
@@ -2457,7 +2597,14 @@ impl AppState {
                 cx,
             )
         };
-        let sep = || div().w(px(1.)).h(px(12.)).mx(px(1.5)).flex_none().bg(sep_bg);
+        let sep = || {
+            div()
+                .w(px(1.))
+                .h(px(12.))
+                .mx(px(if narrow { 1. } else { 1.5 }))
+                .flex_none()
+                .bg(sep_bg)
+        };
 
         let mut row = h_flex().h_full().flex_none().items_center();
         // 1. Heading level.
@@ -2544,9 +2691,8 @@ impl AppState {
             in_task,
             shortcuts::MD_TASK,
         ));
-        // The block tools are the least used group. A narrow window keeps them
-        // (their shortcuts still work) but drops their buttons, so the same
-        // pill always shows a complete set of icons instead of a cut-off row.
+        // In narrow windows the 4 block tools fold into an overflow trigger so
+        // every formatting action stays reachable without clipping the pill.
         if !narrow {
             row = row.child(btn(
                 "md-quote",
@@ -2572,6 +2718,32 @@ impl AppState {
                 false,
                 shortcuts::MD_TABLE,
             ));
+        } else {
+            let more_app = app.clone();
+            let more_active =
+                self.editor_popover == Some(EditorPopover::MdMore) || in_quote || in_code_block;
+            row = row.child(md_tb_icon(
+                "md-more",
+                "更多格式",
+                AssetIconName::Ellipsis,
+                more_active,
+                true,
+                bounds.clone(),
+                hover_for("md-more", "更多格式", ""),
+                move |_, _, cx| {
+                    more_app.update(cx, |this, cx| {
+                        this.md_tip = None;
+                        this.md_tip_closed_at = None;
+                        this.editor_popover = match this.editor_popover {
+                            Some(EditorPopover::MdMore) => None,
+                            _ => Some(EditorPopover::MdMore),
+                        };
+                        cx.notify();
+                    });
+                },
+                window,
+                cx,
+            ));
         }
 
         // Borderless iOS translucent capsule: outer pill owns the rounded fill
@@ -2580,7 +2752,7 @@ impl AppState {
         h_flex()
             .min_w_0()
             .h(px(30.))
-            .px(px(4.))
+            .px(px(if narrow { 3. } else { 4. }))
             .items_center()
             .rounded(px(9999.))
             .bg(paper_capsule_bg(is_white_paper))
@@ -2602,6 +2774,7 @@ impl AppState {
     fn render_palette_capsule(
         &self,
         current_theme: &'static ThemeSpec,
+        narrow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2610,8 +2783,8 @@ impl AppState {
         let mut palette = h_flex()
             .h(px(30.))
             .items_center()
-            .gap(px(2.5))
-            .px(px(7.))
+            .gap(px(if narrow { 1.5 } else { 2.5 }))
+            .px(px(if narrow { 5. } else { 7. }))
             .rounded(px(9999.))
             .bg(paper_capsule_bg(is_white_paper))
             .shadow(paper_capsule_shadow(is_white_paper))
@@ -2668,14 +2841,19 @@ impl AppState {
                 .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                     if *hovered {
                         if let Some(b) = this.md_tip_bounds.borrow().get(t.name).copied() {
+                            let warm = this.md_tip.is_some()
+                                || this
+                                    .md_tip_closed_at
+                                    .is_some_and(|at| at.elapsed() < Duration::from_millis(260));
                             this.md_tip = Some(MdTip {
                                 id: t.name,
                                 label: t.label,
                                 // No shortcut: the hint shows the name alone.
                                 action: "",
-                                x: b.left(),
+                                x: b.center().x,
                                 y: b.bottom(),
-                                glide: false,
+                                above: false,
+                                glide: warm,
                             });
                             this.md_tip_closed_at = None;
                         }
@@ -2808,55 +2986,58 @@ impl AppState {
 
         let header = self.render_editor_header(&editor, theme, window, cx);
 
-        let sheet_body = div()
-            .w_full()
-            .relative()
-            // Title: borderless single-line field, visually part of the note sheet.
-            .child(
-                div()
-                    .id("editor-title-row")
-                    .w_full()
-                    .px_8()
-                    .pt(px(22.))
-                    .pb(px(10.))
-                    .child(
-                        // The stock input frame is a 32px control with 8px of
-                        // vertical padding and a 20px line box, which clips
-                        // 22px glyphs. The frame hugs one full title line.
-                        Input::new(&title_input)
-                            .appearance(false)
-                            .bordered(false)
-                            .focus_bordered(false)
-                            .h(TITLE_LINE_H)
-                            .py_0()
-                            .px(EDITOR_TEXT_INSET)
-                            .line_height(TITLE_LINE_H)
-                            .text_size(TITLE_TEXT_SIZE)
-                            .font_weight(FontWeight::BOLD),
-                    ),
-            )
-            // Whisper ink rule separating the note title from the markdown body.
-            .child(
-                div()
-                    .w_full()
-                    .px_8()
-                    .child(
+        // Full-bleed paper holds a centered reading measure (780px text column +
+        // 64px horizontal inset = 844px) so wide/maximized screens stay airy and
+        // easy to scan instead of stretching lines edge-to-edge.
+        let sheet_body = div().w_full().relative().child(
+            div()
+                .w_full()
+                .max_w(px(844.))
+                .mx_auto()
+                // Title: borderless single-line field, visually part of the note sheet.
+                .child(
+                    div()
+                        .id("editor-title-row")
+                        .w_full()
+                        .px_8()
+                        .pt(px(22.))
+                        .pb(px(10.))
+                        .child(
+                            // The stock input frame is a 32px control with 8px of
+                            // vertical padding and a 20px line box, which clips
+                            // 22px glyphs. The frame hugs one full title line.
+                            Input::new(&title_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .h(TITLE_LINE_H)
+                                .py_0()
+                                .px(EDITOR_TEXT_INSET)
+                                .line_height(TITLE_LINE_H)
+                                .text_size(TITLE_TEXT_SIZE)
+                                .font_weight(FontWeight::BOLD),
+                        ),
+                )
+                // Whisper ink rule separating the note title from the markdown body.
+                .child(
+                    div().w_full().px_8().child(
                         div()
                             .w_full()
                             .px(EDITOR_TEXT_INSET)
                             .child(div().w_full().h(px(1.)).bg(ink(0.042))),
                     ),
-            )
-            // Body: markdown editor with comfortable measure and breathing room.
-            .child(
-                div()
-                    .id("editor-body-row")
-                    .w_full()
-                    .px_8()
-                    .pt(px(16.))
-                    .pb_6()
-                    .child(note_editor(&editor, 12, cx)),
-            );
+                )
+                // Body: markdown editor with comfortable measure and breathing room.
+                .child(
+                    div()
+                        .id("editor-body-row")
+                        .w_full()
+                        .px_8()
+                        .pt(px(16.))
+                        .pb_6()
+                        .child(note_editor(&editor, 12, cx)),
+                ),
+        );
 
         let animated_sheet: AnyElement = match (&self.selected_id, reduce_motion) {
             (Some(sel_id), false) => sheet_body
@@ -2869,14 +3050,21 @@ impl AppState {
             _ => sheet_body.into_any_element(),
         };
 
-        let editor_content = div()
-            .id("editor-canvas")
+        let editor_content = v_flex()
+            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .text_color(rgb(0x232B36))
-            .child(animated_sheet);
+            .child(
+                div()
+                    .id("editor-canvas")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .text_color(rgb(0x232B36))
+                    .child(animated_sheet),
+            )
+            .vertical_scrollbar(&self.scroll);
 
         // Footer left: the current note's tags + only busy/error states, all
         // rendered through `ink(alpha)` so every paper colour reads cleanly.
@@ -2958,6 +3146,83 @@ impl AppState {
             );
         }
 
+        let footer_bounds = self.md_tip_bounds.clone();
+        let tags_popover_open = self.editor_popover == Some(EditorPopover::NoteTags);
+        let tag_add_btn = div()
+            .id("footer-tag-add")
+            .size(px(20.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(if tags_popover_open {
+                ink(0.11)
+            } else {
+                pill_bg
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(ink(0.10)))
+            .active(|s| s.bg(ink(0.15)))
+            .child(
+                Icon::new(IconName::Plus)
+                    .size(px(10.5))
+                    .text_color(if tags_popover_open { ink(0.86) } else { pill_fg }),
+            )
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label("管理当前便签的标签")
+            .focus_visible(|s| s.shadow(focus_ring()))
+            .on_prepaint({
+                let footer_bounds = footer_bounds.clone();
+                move |b, _, _| {
+                    footer_bounds.borrow_mut().insert("footer-tag-add", b);
+                }
+            })
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                if *hovered {
+                    if let Some(b) = this.md_tip_bounds.borrow().get("footer-tag-add").copied() {
+                        this.md_tip = Some(MdTip {
+                            id: "footer-tag-add",
+                            label: "管理标签",
+                            action: "",
+                            x: b.center().x,
+                            y: b.top(),
+                            above: true,
+                            glide: false,
+                        });
+                        this.md_tip_closed_at = None;
+                    }
+                } else if this
+                    .md_tip
+                    .is_some_and(|tip| tip.id == "footer-tag-add")
+                {
+                    this.md_tip = None;
+                    this.md_tip_closed_at = Some(Instant::now());
+                }
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.md_tip = None;
+                    this.editor_popover = match this.editor_popover {
+                        Some(EditorPopover::NoteTags) => None,
+                        _ => Some(EditorPopover::NoteTags),
+                    };
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.md_tip = None;
+                this.md_tip_closed_at = None;
+                this.editor_popover = match this.editor_popover {
+                    Some(EditorPopover::NoteTags) => None,
+                    _ => Some(EditorPopover::NoteTags),
+                };
+                cx.notify();
+            }));
+
         let tags_row = h_flex()
             .flex_1()
             .items_center()
@@ -2974,9 +3239,83 @@ impl AppState {
                         h_flex()
                             .items_center()
                             .gap_1p5()
-                            .children(tag_chips),
+                            .children(tag_chips)
+                            .child(tag_add_btn),
                     ),
             );
+
+        let current_note_id = self.selected_id.clone();
+        let current_pinned = current_note_id
+            .as_deref()
+            .is_some_and(|id| self.is_pinned(id));
+        let pin_label = if current_pinned { "取消置顶" } else { "置顶便签" };
+        let pin_btn = current_note_id.map(|note_id| {
+            let note_id_key = note_id.clone();
+            div()
+                .id("footer-pin-btn")
+                .size(px(20.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .when(current_pinned, |el| {
+                    el.bg(hsla(214. / 360., 0.45, 0.45, 0.12))
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(ink(0.08)))
+                .active(|s| s.bg(ink(0.14)))
+                .child(
+                    Icon::new(AssetIconName::Pin)
+                        .size(px(11.))
+                        .text_color(if current_pinned {
+                            rgb(ACCENT).into()
+                        } else {
+                            meta_color
+                        }),
+                )
+                .tab_index(0)
+                .role(Role::Button)
+                .aria_label(pin_label)
+                .focus_visible(|s| s.shadow(focus_ring()))
+                .on_prepaint(move |b, _, _| {
+                    footer_bounds.borrow_mut().insert("footer-pin-btn", b);
+                })
+                .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                    if *hovered {
+                        if let Some(b) = this.md_tip_bounds.borrow().get("footer-pin-btn").copied()
+                        {
+                            this.md_tip = Some(MdTip {
+                                id: "footer-pin-btn",
+                                label: pin_label,
+                                action: "",
+                                x: b.center().x,
+                                y: b.top(),
+                                above: true,
+                                glide: false,
+                            });
+                            this.md_tip_closed_at = None;
+                        }
+                    } else if this.md_tip.is_some_and(|tip| tip.id == "footer-pin-btn") {
+                        this.md_tip = None;
+                        this.md_tip_closed_at = Some(Instant::now());
+                    }
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        this.toggle_pin(&note_id_key, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    // The hover hint's label names the action that was just
+                    // taken; leaving it up would keep saying "pin" after the
+                    // note is pinned.
+                    this.md_tip = None;
+                    this.toggle_pin(&note_id, cx);
+                }))
+        });
 
         let footer = h_flex()
             .id("editor-footer")
@@ -3047,8 +3386,9 @@ impl AppState {
             .child(
                 h_flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
                     .flex_none()
+                    .when_some(pin_btn, |el, btn| el.child(btn))
                     .when(chars > 0, |el| {
                         el.child(
                             Label::new(format!("共 {chars} 字 · {lines} 行"))
@@ -3083,6 +3423,311 @@ impl AppState {
             .child(header)
             .child(editor_content)
             .child(footer)
+    }
+
+    /// Floating popover for the narrow toolbar's overflow actions (`MdMore`)
+    /// or the editor footer's quick tag manager (`NoteTags`).
+    fn render_editor_popover(
+        &self,
+        which: EditorPopover,
+        progress: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let progress = progress.clamp(0., 1.);
+        let reduce_motion = cx.reduce_motion();
+        let vp = window.viewport_size();
+        let open = self.editor_popover.is_some();
+
+        let (card_w, anchor, open_above, content): (Pixels, Bounds<Pixels>, bool, Div) = match which
+        {
+            EditorPopover::MdMore => {
+                if vp.width >= px(1095.) {
+                    return None;
+                }
+                let editor = self.editor.as_ref()?.clone();
+                let anchor = self.md_tip_bounds.borrow().get("md-more").copied()?;
+                let (kind, in_code_block, in_quote) = {
+                    let e = editor.read(cx);
+                    let k = e.block_kind_at_caret();
+                    (k, k == Some(BlockKind::CodeBlock), e.model().in_blockquote())
+                };
+                let items: [(&'static str, AssetIconName, bool, &'static str); 4] = [
+                    ("md-more-quote", AssetIconName::TextQuote, in_quote, shortcuts::MD_QUOTE),
+                    (
+                        "md-more-codeblock",
+                        AssetIconName::SquareCode,
+                        in_code_block,
+                        shortcuts::MD_CODE_BLOCK,
+                    ),
+                    ("md-more-hr", AssetIconName::Minus, false, shortcuts::MD_RULE),
+                    ("md-more-table", AssetIconName::Table, false, shortcuts::MD_TABLE),
+                ];
+                let mut list = v_flex().gap(px(2.));
+                for (id, icon, active, action) in items {
+                    let cmd = md_command(action, kind);
+                    let enabled = cmd.is_some();
+                    let label = shortcuts::action_def(action)
+                        .map(|def| def.label)
+                        .unwrap_or_default();
+                    let keys = self.keymap.label(action);
+                    let ed = editor.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(id)
+                            .h(px(30.))
+                            .px(px(9.))
+                            .gap(px(8.))
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(8.))
+                            .when(active, |el| el.bg(hsla(212. / 360., 0.52, 0.48, 0.09)))
+                            .when(enabled, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(shell_hover()))
+                                    .active(|s| s.bg(shell_active()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.editor_popover = None;
+                                        if let Some(cmd) = cmd.clone() {
+                                            ed.update(cx, |s, cx| {
+                                                let _ = s.run(cmd, cx);
+                                                s.focus(window, cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    }))
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(Icon::new(icon).size(px(13.5)).flex_none().text_color(
+                                        if !enabled {
+                                            rgb(INK_MUTED)
+                                        } else if active {
+                                            rgb(ACCENT)
+                                        } else {
+                                            rgb(INK_SECONDARY)
+                                        },
+                                    ))
+                                    .child(
+                                        Label::new(label)
+                                            .id(ElementId::Name(format!("{id}-label").into()))
+                                            .text_size(px(12.))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if !enabled {
+                                                rgb(INK_MUTED)
+                                            } else if active {
+                                                rgb(ACCENT)
+                                            } else {
+                                                rgb(INK_PRIMARY)
+                                            }),
+                                    ),
+                            )
+                            .when_some(keys, |el, keys| {
+                                el.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.5))
+                                        .bg(rgb(0xF3F5F8))
+                                        .text_size(px(10.))
+                                        .text_color(rgb(INK_MUTED))
+                                        .child(keys),
+                                )
+                            }),
+                    );
+                }
+                (px(210.), anchor, false, list)
+            }
+            EditorPopover::NoteTags => {
+                let note_id = self.selected_id.as_ref()?.clone();
+                let anchor = self.md_tip_bounds.borrow().get("footer-tag-add").copied()?;
+                let attached: Vec<i64> = self
+                    .tags_for_note(&note_id)
+                    .iter()
+                    .map(|t| t.id)
+                    .collect();
+
+                let mut list = v_flex().gap(px(2.));
+                if self.tags_list.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(9.))
+                            .py(px(7.))
+                            .text_size(px(11.5))
+                            .text_color(rgb(INK_MUTED))
+                            .child("暂无标签，可先新建一个"),
+                    );
+                } else {
+                    let mut rows = v_flex().gap(px(2.));
+                    for tag in &self.tags_list {
+                        let tid = tag.id;
+                        let selected = attached.contains(&tid);
+                        let nid = note_id.clone();
+                        rows = rows.child(
+                            h_flex()
+                                .id(ElementId::Name(format!("editor-tag-opt-{tid}").into()))
+                                .h(px(30.))
+                                .px(px(9.))
+                                .gap(px(7.))
+                                .items_center()
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .when(selected, |el| el.bg(hsla(212. / 360., 0.52, 0.48, 0.08)))
+                                .hover(|s| s.bg(shell_hover()))
+                                .active(|s| s.bg(shell_active()))
+                                .child(
+                                    div()
+                                        .w(px(13.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(selected, |el| {
+                                            el.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(12.))
+                                                    .text_color(rgb(ACCENT)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Label::new(format!("#{}", tag.name))
+                                        .id(ElementId::Name(
+                                            format!("editor-tag-opt-lbl-{tid}").into(),
+                                        ))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if selected { ACCENT } else { INK_PRIMARY })),
+                                )
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_tag_for(&nid, tid, cx);
+                                })),
+                        );
+                    }
+                    list = list.child(
+                        div()
+                            .id("editor-tag-list-scroll")
+                            .max_h(px(210.))
+                            .overflow_y_scroll()
+                            .child(rows),
+                    );
+                }
+
+                list = list
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(1.))
+                            .my(px(3.))
+                            .bg(hsla(220. / 360., 0.20, 0.18, 0.06)),
+                    )
+                    .child(
+                        h_flex()
+                            .id("editor-tag-new")
+                            .h(px(30.))
+                            .px(px(9.))
+                            .gap(px(7.))
+                            .items_center()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(shell_hover()))
+                            .active(|s| s.bg(shell_active()))
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .size(px(12.))
+                                    .flex_none()
+                                    .text_color(rgb(ACCENT)),
+                            )
+                            .child(
+                                Label::new("新建标签…")
+                                    .id("editor-tag-new-label")
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(ACCENT)),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.editor_popover = None;
+                                if !this.show_sidebar_add_tag {
+                                    this.toggle_sidebar_add_tag(window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    );
+                (px(196.), anchor, true, list)
+            }
+        };
+
+        let left = anchor
+            .left()
+            .min(vp.width - card_w - px(14.))
+            .max(px(14.));
+        let slide = if reduce_motion {
+            0.
+        } else {
+            (1. - progress) * 5.
+        };
+
+        let card = v_flex()
+            .id("editor-popover-card")
+            .absolute()
+            .left(left)
+            .map(|el| {
+                if open_above {
+                    // Positioned from the bottom of the shield (`top: TITLEBAR_H .. bottom: 0`),
+                    // so it rests directly above the footer button regardless of list height.
+                    let bottom = (vp.height - anchor.top() + px(8.) - px(slide)).max(px(12.));
+                    el.bottom(bottom)
+                } else {
+                    let top = (anchor.bottom() - TITLEBAR_H + px(6.) - px(slide)).max(px(4.));
+                    el.top(top)
+                }
+            })
+            .w(card_w)
+            .p(px(5.))
+            .opacity(progress)
+            .rounded(px(12.))
+            .bg(rgb(0xFFFFFF))
+            .border_1()
+            .border_color(hsla(220. / 360., 0.20, 0.16, 0.10))
+            .shadow(modal_surface_shadow_faded(progress))
+            .when(open, |el| {
+                el.occlude().on_click(|_, _, cx| cx.stop_propagation())
+            })
+            .child(content);
+
+        Some(
+            div()
+                .id("editor-popover-shield")
+                .absolute()
+                .top(TITLEBAR_H)
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .when(open, |el| {
+                    el.occlude().on_click(cx.listener(|this, _, _window, cx| {
+                        this.editor_popover = None;
+                        cx.notify();
+                    }))
+                })
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     /// Floating popover anchored below the toolbar Link button (`[text](url)`).
@@ -3390,6 +4035,7 @@ pub(crate) fn settings_pill(id: &'static str, label: &'static str, enabled: bool
         .shadow(ios_field_shadow())
         .when(enabled, |el| {
             el.cursor_pointer()
+                .role(Role::Button)
                 .hover(|s| s.bg(rgb(0xFAFBFD)))
                 .active(|s| s.bg(rgb(0xECEEF4)))
         })
@@ -3415,6 +4061,7 @@ pub(crate) fn secondary_pill(id: &'static str, label: &'static str, enabled: boo
         .bg(rgb(0xF3F5F8))
         .when(enabled, |el| {
             el.cursor_pointer()
+                .role(Role::Button)
                 .hover(|s| s.bg(rgb(0xEAECEF)))
                 .active(|s| s.bg(rgb(0xDFE3EC)))
         })
@@ -3439,8 +4086,12 @@ pub(crate) fn primary_pill(id: &'static str, label: &'static str) -> Stateful<Di
         .bg(rgb(PRIMARY_BTN))
         .shadow(primary_pill_shadow())
         .cursor_pointer()
+        .role(Role::Button)
         .hover(|s| s.bg(rgb(PRIMARY_BTN_HOVER)))
-        .active(|s| s.bg(rgb(PRIMARY_BTN_ACTIVE)))
+        .active(|s| {
+            s.bg(rgb(PRIMARY_BTN_ACTIVE))
+                .shadow(primary_pill_shadow_pressed())
+        })
         .child(
             Label::new(label)
                 .text_size(px(12.))
@@ -3486,6 +4137,7 @@ pub(crate) fn settings_switch(
         .flex_none()
         .rounded_full()
         .bg(track_bg)
+        .role(Role::Switch)
         .hover(move |s| s.bg(if on { on_hover } else { off_hover }))
         .active(|s| s.opacity(0.88))
         .cursor_pointer()

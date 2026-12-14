@@ -7,13 +7,15 @@
 
 use crate::state::{get_theme, AppState};
 use crate::ui::{
-    app_logo, ink, note_editor_min_h, primary_pill, INK_MUTED, INK_PRIMARY, INK_SECONDARY,
+    app_logo, ink, note_editor_min_h, primary_pill, secondary_pill, INK_MUTED, INK_PRIMARY,
+    INK_SECONDARY,
 };
 use crate::win;
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::animation::cubic_bezier;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -254,28 +256,6 @@ impl QuickNote {
     }
 }
 
-/// Crisp secondary capsule button for the pure-white quick-note surface.
-fn paper_pill(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(12.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(px(9999.))
-        .bg(rgb(0xF3F5F8))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(0xEAECEF)))
-        .active(|s| s.bg(rgb(0xDFE3EA)))
-        .child(
-            Label::new(label)
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(INK_PRIMARY)),
-        )
-}
-
 impl Render for QuickNote {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Quick notes start on crisp pure-white paper to match default notes.
@@ -330,6 +310,8 @@ impl Render for QuickNote {
                         .justify_center()
                         .rounded_full()
                         .cursor_pointer()
+                        .role(Role::Button)
+                        .aria_label("关闭快速记事")
                         .hover(|s| s.bg(ink(0.055)))
                         .active(|s| s.bg(ink(0.10)))
                         .child(
@@ -366,14 +348,14 @@ impl Render for QuickNote {
                         .child(
                             div()
                                 .line_height(px(24.))
-                                .text_color(rgb(0x9BA3B0))
+                                .text_color(rgb(INK_MUTED))
                                 .child("写点什么…"),
                         )
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .line_height(px(16.))
-                                .text_color(rgb(0xB0B7C3))
+                                .text_color(rgb(INK_MUTED))
                                 .child(
                                     "Enter 完成 · Shift+Enter 换行 · Ctrl+Enter 打开主面板 · Esc 收起",
                                 ),
@@ -394,16 +376,23 @@ impl Render for QuickNote {
                 .into_any_element()
         };
 
-        let body = div()
-            .id("quick-body")
+        let body = v_flex()
+            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .text_color(rgb(0x1E2530))
-            // A click below the last line still lands in the note.
-            .on_click(cx.listener(|this, _, window, cx| this.focus_editor(window, cx)))
-            .child(animated_body);
+            .child(
+                div()
+                    .id("quick-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .text_color(rgb(0x232B36))
+                    // A click below the last line still lands in the note.
+                    .on_click(cx.listener(|this, _, window, cx| this.focus_editor(window, cx)))
+                    .child(animated_body),
+            )
+            .vertical_scrollbar(&self.scroll);
 
         let (status_icon, status_text, status_color): (Option<AssetIconName>, String, Hsla) =
             match &self.status {
@@ -454,9 +443,14 @@ impl Render for QuickNote {
                             .child(status_text),
                     ),
             )
-            .child(paper_pill("quick-open-main", "打开主面板").on_click(cx.listener(
-                |this, _, _, cx| this.request(QuickAction::OpenMain, cx),
-            )))
+            .child(
+                secondary_pill("quick-open-main", "打开主面板", true)
+                    .h(px(28.))
+                    .px(px(12.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.request(QuickAction::OpenMain, cx)
+                    })),
+            )
             .child(
                 primary_pill("quick-done", "完成")
                     .h(px(28.))

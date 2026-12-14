@@ -10,16 +10,16 @@ use crate::state::{
 use crate::ui::{
     app_logo, field_border_color, group_border_color, ios_field_shadow, lerp_rgba,
     modal_surface_shadow_faded, nav_pill_shadow_faded, primary_pill_shadow,
-    primary_pill_shadow_pressed, secondary_pill,
-    settings_pill, settings_switch, shell_active, shell_hover, specular_rim, spinning_icon,
-    GROUP_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY, PRIMARY_BTN, PRIMARY_BTN_ACTIVE,
-    PRIMARY_BTN_HOVER, SHELL_BG, TITLEBAR_H,
+    primary_pill_shadow_pressed, secondary_pill, settings_pill, settings_switch, shell_active,
+    shell_hover, specular_rim, spinning_icon, GROUP_BG, INK_MUTED, INK_PRIMARY, INK_SECONDARY,
+    PRIMARY_BTN, PRIMARY_BTN_ACTIVE, PRIMARY_BTN_HOVER, SHELL_BG, TITLEBAR_H,
 };
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::animation::{cubic_bezier, ease_out_cubic};
 use gpui_kit::base::{h_flex, spring, transition, v_flex, Presence, Spring, Transition};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -266,6 +266,7 @@ fn danger_pill(id: &'static str, label: &'static str, enabled: bool) -> Stateful
         .bg(rgb(if enabled { DANGER } else { 0xEDC3C5 }))
         .when(enabled, |el| {
             el.cursor_pointer()
+                .role(Role::Button)
                 .shadow(vec![
                     BoxShadow {
                         inset: true,
@@ -618,6 +619,8 @@ impl AppState {
                     .justify_center()
                     .rounded_full()
                     .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label("关闭设置")
                     .hover(|el| el.bg(shell_hover()))
                     .active(|el| el.bg(shell_active()))
                     .child(
@@ -638,27 +641,34 @@ impl AppState {
                 // The padding lives inside the scrolling body, not on the
                 // card: the scroll area clips to its own box, and controls at
                 // its very edge would lose their soft shadows there.
-                div()
-                    .id(body_id)
+                v_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.settings_scroll)
-                    // The drop-down list hangs from its button; once the
-                    // page scrolls it would drift away with it.
-                    .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
-                        if this.settings_menu.take().is_some() {
-                            cx.notify();
-                        }
-                    }))
                     .child(
                         div()
-                            .pl(px(24.))
-                            .pr(px(22.))
-                            .pt(px(14.))
-                            .pb(px(22.))
-                            .child(content),
-                    ),
+                            .id(body_id)
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.settings_scroll)
+                            // The drop-down list hangs from its button; once the
+                            // page scrolls it would drift away with it.
+                            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
+                                if this.settings_menu.take().is_some() {
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .pl(px(24.))
+                                    .pr(px(22.))
+                                    .pt(px(14.))
+                                    .pb(px(22.))
+                                    .child(content),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.settings_scroll),
             );
 
         // Never larger than the window: the page scrolls instead.
@@ -750,6 +760,8 @@ impl AppState {
             .items_center()
             .rounded(px(10.))
             .cursor_pointer()
+            .role(Role::Tab)
+            .aria_selected(selected)
             .when(!selected, |el| {
                 el.hover(|s| s.bg(shell_hover()))
                     .active(|s| s.bg(shell_active()))
@@ -918,6 +930,8 @@ impl AppState {
                     })
                     .when(tray, |el| {
                         el.cursor_pointer()
+                            .role(Role::Button)
+                            .aria_label("关闭窗口时的行为")
                             .hover(|s| s.bg(rgb(0xFAFBFD)))
                             .active(|s| s.bg(rgb(0xECEEF4)))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1245,6 +1259,7 @@ impl AppState {
                     .when(!testing, |el| {
                         el.shadow(primary_pill_shadow())
                             .cursor_pointer()
+                            .role(Role::Button)
                             .hover(|s| s.bg(rgb(PRIMARY_BTN_HOVER)))
                             .active(|s| {
                                 s.bg(rgb(PRIMARY_BTN_ACTIVE))
@@ -1282,6 +1297,7 @@ impl AppState {
                     .when(!syncing, |el| {
                         el.shadow(ios_field_shadow())
                             .cursor_pointer()
+                            .role(Role::Button)
                             .hover(|s| s.bg(rgb(0xFAFBFD)))
                             .active(|s| s.bg(rgb(0xECEEF4)))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1676,6 +1692,8 @@ impl AppState {
             .justify_center()
             .rounded(px(9.))
             .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(format!("快捷键：{}", def.label))
             .border_1()
             .map(|el| {
                 if recording {
@@ -1847,6 +1865,7 @@ impl AppState {
                                 .bg(rgb(PRIMARY_BTN))
                                 .shadow(primary_pill_shadow())
                                 .cursor_pointer()
+                                .role(Role::Button)
                                 .hover(|s| s.bg(rgb(PRIMARY_BTN_HOVER)))
                                 .active(|s| {
                                 s.bg(rgb(PRIMARY_BTN_ACTIVE))

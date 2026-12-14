@@ -350,7 +350,7 @@ pub(crate) fn open_note_link(raw: &str, cx: &mut App) {
     }
 }
 
-/// One markdown-toolbar hover hint, anchored in window coordinates.
+/// One hover hint, anchored in window coordinates.
 #[derive(Clone, Copy)]
 pub struct MdTip {
     /// Which button owns this hint, so leaving another button cannot clear it.
@@ -359,12 +359,24 @@ pub struct MdTip {
     /// The shortcut action behind the button; the hint shows whatever keys
     /// are bound to it at the moment.
     pub action: &'static str,
-    /// Button's left edge and bottom edge in window coordinates.
+    /// Trigger's horizontal center in window coordinates (clamped inside the viewport).
     pub x: Pixels,
+    /// Trigger's anchor edge: bottom edge when `above == false`, top edge when `above == true`.
     pub y: Pixels,
+    /// Paint above `y` instead of below (for triggers near the bottom of the window).
+    pub above: bool,
     /// Whether the hint transitioned from an adjacent button while warm, so
     /// its x-position springs smoothly instead of snapping from a cold origin.
     pub glide: bool,
+}
+
+/// Which lightweight popover anchored inside the editor canvas is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorPopover {
+    /// Narrow-window overflow menu for block Markdown actions (quote/code/hr/table).
+    MdMore,
+    /// Quick tag picker anchored to the `+` button in the editor footer.
+    NoteTags,
 }
 
 /// One note's text kept for search: the original Markdown, so a match can be
@@ -396,6 +408,8 @@ pub struct AppState {
     pub selected_id: Option<String>,
     pub editor: Option<Entity<BlockEditorState>>,
     pub scroll: ScrollHandle,
+    pub cards_scroll: ScrollHandle,
+    pub sidebar_scroll: ScrollHandle,
     pub tag_filter: Option<i64>,
     pub search_query: String,
     pub tags_list: Vec<Tag>,
@@ -508,6 +522,10 @@ pub struct AppState {
     pub link_inputs: Option<LinkInputs>,
     pub link_popover: Option<LinkPopover>,
     pub link_popover_open: bool,
+    /// Lightweight anchored popover inside the editor (narrow toolbar overflow / footer tags).
+    pub editor_popover: Option<EditorPopover>,
+    /// Last shown editor popover kept across exit fade-out for `Presence`.
+    pub editor_popover_last: Option<EditorPopover>,
 
     // Settings dialog
     pub settings_page: SettingsPage,
@@ -627,6 +645,8 @@ impl AppState {
             selected_id: None,
             editor: None,
             scroll: ScrollHandle::new(),
+            cards_scroll: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
             tag_filter: None,
             search_query: String::new(),
             tags_list: Vec::new(),
@@ -676,6 +696,8 @@ impl AppState {
             link_inputs: None,
             link_popover: None,
             link_popover_open: false,
+            editor_popover: None,
+            editor_popover_last: None,
             settings_page: SettingsPage::General,
             settings_page_dir: 1.0,
             settings_page_seq: 0,
@@ -1060,6 +1082,7 @@ impl AppState {
         self.editor = Some(editor);
         self.title_input = Some(title_input);
         self.selected_id = Some(id.to_string());
+        self.editor_popover = None;
         // Store the composed document (title + body): it is what the editor
         // would write back, so comparing against it later tells whether the
         // user changed anything.
@@ -1690,6 +1713,7 @@ impl AppState {
         self.webdav_test = WebDavTest::Idle;
         self.pending_adopt = None;
         self.settings_menu = None;
+        self.editor_popover = None;
         self.set_recording(None);
         self.shortcut_error = None;
         self.confirm_clear = None;
@@ -2853,6 +2877,7 @@ impl AppState {
         self.md_tip = None;
         self.md_tip_closed_at = None;
         self.md_tip_hover = None;
+        self.editor_popover = None;
         self.ensure_link_inputs(window, cx);
 
         let initial_text = target.text.clone().unwrap_or_default();

@@ -150,6 +150,12 @@ impl AppState {
             }
             return;
         }
+        if self.editor_popover.is_some() && plain && key == "escape" {
+            cx.stop_propagation();
+            self.editor_popover = None;
+            cx.notify();
+            return;
+        }
         // AltGr on some keyboard layouts is Ctrl+Alt: a key that types a
         // character in the focused field is left alone.
         if event.input_preference == InputPreference::CharacterInput {
