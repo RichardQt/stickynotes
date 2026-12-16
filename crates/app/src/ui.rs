@@ -38,6 +38,34 @@ pub(crate) const TITLEBAR_H: Pixels = px(38.);
 /// trigger stay comfortably visible down to the 1000px minimum window width.
 const MD_TOOLBAR_NARROW_W: Pixels = px(1155.);
 
+/// Room a floating card keeps from the window's left, right and bottom edges.
+const FLOAT_MARGIN: Pixels = px(12.);
+/// Width of the AI expansion card; a narrower window narrows it.
+const AI_CARD_W: Pixels = px(396.);
+/// Most the AI expansion preview's text grows to before it scrolls.
+const AI_PREVIEW_MAX_H: Pixels = px(230.);
+/// Least room planned for that text when the window is short.
+const AI_PREVIEW_MIN_H: Pixels = px(72.);
+/// The AI expansion card less its preview text, as `render_ai_expand_popover`
+/// lays it out: padding and border 30, header 22, a three-line excerpt 87,
+/// modes 25, instruction 32, the preview's frame and status line 49, the
+/// action footer 30, and five 10px gaps. An excerpt or an error that runs
+/// longer takes its room from the preview text instead of pushing the card
+/// past the window's edge.
+const AI_CARD_CHROME_H: Pixels = px(326.);
+/// The AI expansion card showing a notice instead (no model, no selection).
+const AI_CARD_NOTICE_H: Pixels = px(200.);
+/// An AI error message shows five lines, then scrolls.
+const AI_ERROR_MAX_H: Pixels = px(85.);
+/// Width of the right-click AI palette.
+const AI_MENU_W: Pixels = px(248.);
+/// The right-click AI palette with its presets, as `render_ai_context_menu`
+/// lays it out: padding and border 14, header 27, two dividers 16, four 49px
+/// rows and their gaps 204, and the custom row 31.
+const AI_MENU_PRESETS_H: Pixels = px(292.);
+/// The right-click AI palette showing a notice instead.
+const AI_MENU_NOTICE_H: Pixels = px(144.);
+
 /// Note title type size and the line box that holds it. The line box must
 /// clear the font's full ascent + descent (about 1.33em for the system UI
 /// and CJK fallback fonts), or the input clips the glyphs.
@@ -825,6 +853,60 @@ fn md_tip_overlay(
                     ),
             )
         })
+}
+
+/// Where a floating card goes when it needs `want_h` of height: `gap` under
+/// `anchor` if it fits there, `gap` above it if it fits there instead, and
+/// otherwise as low as it can sit and still show `want_h`, never over the
+/// titlebar. Returns the card's origin in window coordinates, its width (a
+/// narrow window narrows it), and as height the room from that top down to
+/// the window's bottom margin: capped by it, the card cannot spill past the
+/// window, whatever its content turns out to need.
+fn floating_card_frame(
+    viewport: Size<Pixels>,
+    anchor: Point<Pixels>,
+    width: Pixels,
+    want_h: Pixels,
+    gap: Pixels,
+) -> Bounds<Pixels> {
+    let width = width.min(viewport.width - FLOAT_MARGIN * 2.).max(px(0.));
+    let left = anchor
+        .x
+        .min(viewport.width - FLOAT_MARGIN - width)
+        .max(FLOAT_MARGIN);
+    let ceiling = TITLEBAR_H + px(6.);
+    let floor = viewport.height - FLOAT_MARGIN;
+    let below = (anchor.y + gap).max(ceiling);
+    let above = (anchor.y - gap).min(floor) - want_h;
+    let top = if below + want_h <= floor {
+        below
+    } else if above >= ceiling {
+        above
+    } else {
+        (floor - want_h).max(ceiling)
+    };
+    Bounds::new(point(left, top), size(width, (floor - top).max(px(0.))))
+}
+
+/// The height the AI expansion card is placed for: when it can generate, its
+/// tallest, preview text and footer included, so it never has to move while
+/// text streams in or once the footer appears.
+fn ai_card_want_h(can_generate: bool) -> Pixels {
+    if can_generate {
+        AI_CARD_CHROME_H + AI_PREVIEW_MAX_H
+    } else {
+        AI_CARD_NOTICE_H
+    }
+}
+
+/// How tall the AI preview's text may grow in a card with `room` of height.
+/// The floor is a plan, not a minimum: the preview box and its text carry
+/// `min_h_0`, so in a card shorter still they shrink below it rather than
+/// push the footer out of the window. A `min_h` there would bring that back.
+fn ai_preview_max_h(room: Pixels) -> Pixels {
+    (room - AI_CARD_CHROME_H)
+        .min(AI_PREVIEW_MAX_H)
+        .max(AI_PREVIEW_MIN_H)
 }
 
 impl AppState {
@@ -4196,8 +4278,9 @@ impl AppState {
         )
     }
 
-    /// Floating popover anchored below the toolbar AI icon for expanding the
-    /// currently selected note text with live streaming preview.
+    /// Floating popover at the toolbar AI icon or the right-click point for
+    /// expanding the currently selected note text with live streaming
+    /// preview; placed by [`floating_card_frame`], so it stays in the window.
     fn render_ai_expand_popover(
         &self,
         progress: f32,
@@ -4208,7 +4291,6 @@ impl AppState {
         let progress = progress.clamp(0., 1.);
         let reduce_motion = cx.reduce_motion();
         let vp = window.viewport_size();
-        let card_w = px(396.);
         let configured = self.config.ai.is_configured();
         let has_selection = !popover.selected_text.trim().is_empty();
         let generating = popover.status == AiExpandStatus::Generating;
@@ -4217,24 +4299,14 @@ impl AppState {
             generating || has_output || matches!(popover.status, AiExpandStatus::Error(_));
         let capture_live = self.ai_expand_capture_is_current(cx);
 
-        // Anchor left-aligned to the leftmost AI button or right-click cursor,
-        // and reserve enough bottom room so expanded preview + action buttons
-        // never clip below short windows (e.g. 640px min height).
-        let left = popover
-            .anchor
-            .x
-            .min(vp.width - card_w - px(16.))
-            .max(px(16.));
-        let preview_max_h = (vp.height - px(340.)).max(px(130.)).min(px(230.));
-        let reserved_h = if show_preview {
-            preview_max_h + px(250.)
-        } else {
-            px(240.)
-        };
-        let base_top = (popover.anchor.y + px(8.))
-            .min(vp.height - reserved_h)
-            .max(TITLEBAR_H + px(6.));
-        let rel_top = base_top - TITLEBAR_H
+        // Left-aligned to the AI button or the right-click point. Its height
+        // is capped by the room left below its top, and only the preview
+        // gives way to that cap: the action footer stays inside the window,
+        // however short.
+        let want_h = ai_card_want_h(configured && has_selection);
+        let frame = floating_card_frame(vp, popover.anchor, AI_CARD_W, want_h, px(8.));
+        let preview_max_h = ai_preview_max_h(frame.size.height);
+        let rel_top = frame.origin.y - TITLEBAR_H
             + px(if reduce_motion {
                 0.
             } else {
@@ -4305,9 +4377,10 @@ impl AppState {
         let mut card = v_flex()
             .id("ai-expand-card")
             .absolute()
-            .left(left)
+            .left(frame.origin.x)
             .top(rel_top)
-            .w(card_w)
+            .w(frame.size.width)
+            .max_h(frame.size.height)
             .p(px(14.))
             .gap(px(10.))
             .opacity(progress)
@@ -4321,6 +4394,7 @@ impl AppState {
             })
             .child(
                 h_flex()
+                    .flex_none()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -4414,6 +4488,7 @@ impl AppState {
 
             card = card.child(
                 h_flex()
+                    .flex_none()
                     .px(px(10.))
                     .py(px(8.))
                     .gap(px(8.))
@@ -4452,7 +4527,7 @@ impl AppState {
             );
 
             // Quick expansion mode pills (1-click instant start).
-            let mut mode_row = h_flex().gap(px(5.)).flex_wrap();
+            let mut mode_row = h_flex().flex_none().gap(px(5.)).flex_wrap();
             for &mode in ExpandMode::ALL {
                 let selected = popover.mode == mode;
                 let id = match mode {
@@ -4511,6 +4586,7 @@ impl AppState {
                 let active_mode = popover.mode;
                 card = card.child(
                     h_flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(7.))
                         .child(
@@ -4589,9 +4665,12 @@ impl AppState {
                 );
             }
 
-            // Streaming / Done / Error preview box.
+            // Streaming / Done / Error preview box: the one part of the card
+            // that gives up height when the window cannot hold it all
+            // (`min_h_0`), its text scrolling inside instead.
             if show_preview {
                 let mut preview = v_flex()
+                    .min_h_0()
                     .p(px(11.))
                     .gap(px(7.))
                     .rounded(px(11.))
@@ -4606,6 +4685,7 @@ impl AppState {
                     AiExpandStatus::Generating => {
                         preview = preview.child(
                             h_flex()
+                                .flex_none()
                                 .items_center()
                                 .gap(px(6.))
                                 .child(spinning_icon(
@@ -4628,6 +4708,7 @@ impl AppState {
                         let out_chars = popover.output.trim().chars().count();
                         preview = preview.child(
                             h_flex()
+                                .flex_none()
                                 .items_center()
                                 .gap(px(5.))
                                 .child(
@@ -4646,8 +4727,10 @@ impl AppState {
                         );
                     }
                     AiExpandStatus::Error(err) => {
+                        // A network error can carry a long message.
                         preview = preview.child(
                             h_flex()
+                                .flex_none()
                                 .items_start()
                                 .gap(px(6.))
                                 .child(
@@ -4659,8 +4742,11 @@ impl AppState {
                                 )
                                 .child(
                                     div()
+                                        .id("ai-expand-error-scroll")
                                         .flex_1()
                                         .min_w_0()
+                                        .max_h(AI_ERROR_MAX_H)
+                                        .overflow_y_scroll()
                                         .text_size(px(11.5))
                                         .line_height(px(17.))
                                         .text_color(rgb(ERROR_INK))
@@ -4675,6 +4761,7 @@ impl AppState {
                     preview = preview.child(
                         div()
                             .id("ai-expand-output-scroll")
+                            .min_h_0()
                             .max_h(preview_max_h)
                             .w_full()
                             .overflow_y_scroll()
@@ -4697,6 +4784,7 @@ impl AppState {
             if !generating && has_output {
                 let active_mode = popover.mode;
                 let mut footer = h_flex()
+                    .flex_none()
                     .pt(px(2.))
                     .items_center()
                     .gap(px(6.))
@@ -4794,18 +4882,15 @@ impl AppState {
         };
         let has_selection = selected_chars > 0;
 
-        let card_w = px(248.);
-        let est_h = if has_selection && configured {
-            px(252.)
-        } else {
-            px(142.)
-        };
         let anchor = self.ai_menu_anchor;
-        let left = anchor.x.min(vp.width - card_w - px(14.)).max(px(14.));
-        let base_top = (anchor.y + px(4.))
-            .min(vp.height - est_h - px(12.))
-            .max(TITLEBAR_H + px(6.));
-        let rel_top = base_top - TITLEBAR_H
+        let want_h = if has_selection && configured {
+            AI_MENU_PRESETS_H
+        } else {
+            AI_MENU_NOTICE_H
+        };
+        // Under the pointer, or above it near the window's bottom edge.
+        let frame = floating_card_frame(vp, anchor, AI_MENU_W, want_h, px(4.));
+        let rel_top = frame.origin.y - TITLEBAR_H
             + px(if reduce_motion {
                 0.
             } else {
@@ -4883,9 +4968,12 @@ impl AppState {
         let mut card = v_flex()
             .id("ai-context-menu-card")
             .absolute()
-            .left(left)
+            .left(frame.origin.x)
             .top(rel_top)
-            .w(card_w)
+            .w(frame.size.width)
+            // Fits any window the app allows; in one shorter still, it scrolls.
+            .max_h(frame.size.height)
+            .overflow_y_scroll()
             .p(px(6.))
             .opacity(progress)
             .rounded(px(14.))
@@ -5460,5 +5548,150 @@ mod tests {
         }
         assert_eq!(scroll.offset().y, px(-300.));
         assert_eq!(scroll.max_offset().y, max);
+    }
+
+    #[test]
+    fn floating_cards_stay_inside_the_window() {
+        let ceiling = TITLEBAR_H + px(6.);
+        // The smallest window the app allows, larger ones, one shorter and
+        // one narrower than it allows.
+        for (w, h) in [
+            (1000., 640.),
+            (1400., 900.),
+            (1920., 1080.),
+            (1000., 420.),
+            (360., 640.),
+        ] {
+            let vp = size(px(w), px(h));
+            let floor = h - FLOAT_MARGIN.as_f32();
+            for ax in [0., 300., w * 0.5, w - 20., w] {
+                for ay in [TITLEBAR_H.as_f32(), 80., h * 0.5, h - 40., h] {
+                    for (width, want, gap) in [
+                        (AI_CARD_W, ai_card_want_h(true), px(8.)),
+                        (AI_CARD_W, ai_card_want_h(false), px(8.)),
+                        (AI_MENU_W, AI_MENU_PRESETS_H, px(4.)),
+                    ] {
+                        let f = floating_card_frame(vp, point(px(ax), px(ay)), width, want, gap);
+                        let case = format!("{w}x{h} at ({ax}, {ay}), {want:?}: {f:?}");
+                        assert!(f.left() >= FLOAT_MARGIN, "{case}");
+                        assert!(f.right() <= vp.width - FLOAT_MARGIN, "{case}");
+                        assert!(f.top() >= ceiling, "{case}");
+                        assert!((f.bottom().as_f32() - floor).abs() < 0.01, "{case}");
+                        if px(floor) - ceiling >= want {
+                            assert!(f.size.height >= want, "room for all of it: {case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_ai_card_keeps_clear_of_its_anchor_where_it_can() {
+        let want = ai_card_want_h(true);
+        let gap = px(8.);
+        // The smallest window, from the toolbar button (bottom edge at 72):
+        // all of the card fits, under the button.
+        let small = size(px(1000.), px(640.));
+        let f = floating_card_frame(small, point(px(380.), px(72.)), AI_CARD_W, want, gap);
+        assert!(f.top() >= px(72.) && f.size.height >= want, "{f:?}");
+        // Right-clicked mid-note, where it used to run past the window's
+        // bottom edge: it moves up and shows all of itself.
+        let f = floating_card_frame(small, point(px(420.), px(300.)), AI_CARD_W, want, gap);
+        assert!(f.size.height >= want, "{f:?}");
+        // A tall window: under the point when it fits there…
+        let tall = size(px(1400.), px(900.));
+        let f = floating_card_frame(tall, point(px(500.), px(200.)), AI_CARD_W, want, gap);
+        assert_eq!(f.top(), px(208.));
+        // …and above it near the bottom, leaving the clicked line in view.
+        let f = floating_card_frame(tall, point(px(500.), px(800.)), AI_CARD_W, want, gap);
+        assert_eq!(f.top() + want, px(792.));
+    }
+
+    /// The AI card's skeleton: its fixed rows, and the preview whose text
+    /// gives way when the card meets its cap.
+    struct AiCardSkeleton {
+        excerpt_h: Pixels,
+    }
+
+    impl Render for AiCardSkeleton {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let anchor = point(px(420.), px(300.));
+            let frame = floating_card_frame(
+                window.viewport_size(),
+                anchor,
+                AI_CARD_W,
+                ai_card_want_h(true),
+                px(8.),
+            );
+            let preview_max_h = ai_preview_max_h(frame.size.height);
+            let row = |h: Pixels| div().flex_none().h(h);
+            div().size_full().child(
+                v_flex()
+                    .debug_selector(|| "CARD".into())
+                    .absolute()
+                    .left(frame.origin.x)
+                    .top(frame.origin.y)
+                    .w(frame.size.width)
+                    .max_h(frame.size.height)
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .border_1()
+                    .child(row(px(22.)))
+                    .child(row(self.excerpt_h))
+                    .child(row(px(25.)))
+                    .child(row(px(32.)))
+                    .child(
+                        v_flex()
+                            .min_h_0()
+                            .p(px(11.))
+                            .gap(px(7.))
+                            .border_1()
+                            .child(row(px(18.)))
+                            .child(
+                                div()
+                                    .id("ai-skeleton-output")
+                                    .debug_selector(|| "OUTPUT".into())
+                                    .min_h_0()
+                                    .max_h(preview_max_h)
+                                    .w_full()
+                                    .overflow_y_scroll()
+                                    .child(div().h(px(600.))),
+                            ),
+                    )
+                    .child(row(px(30.)).debug_selector(|| "FOOTER".into())),
+            )
+        }
+    }
+
+    #[test]
+    fn a_capped_ai_card_takes_its_overflow_from_the_preview_and_keeps_its_footer() {
+        // (window height, excerpt height, the preview text's height)
+        for (h, excerpt_h, output_h) in [
+            // As planned: everything at full size.
+            (640., 87., Some(230.)),
+            // An excerpt longer than planned: the preview text gives way.
+            (640., 140., None),
+            // A window shorter than the app allows.
+            (420., 87., None),
+        ] {
+            let mut cx = TestAppContext::single();
+            let win = cx.open_window(size(px(1000.), px(h)), |_, _| AiCardSkeleton {
+                excerpt_h: px(excerpt_h),
+            });
+            let mut vcx = VisualTestContext::from_window(win.into(), &mut cx);
+            draw(&mut vcx);
+            let card = vcx.debug_bounds("CARD").expect("card drawn");
+            let footer = vcx.debug_bounds("FOOTER").expect("footer drawn");
+            let output = vcx.debug_bounds("OUTPUT").expect("output drawn");
+            let case = format!("{h} tall, {excerpt_h} excerpt: {card:?} {footer:?} {output:?}");
+            assert!(card.bottom() <= px(h) - FLOAT_MARGIN + px(1.), "{case}");
+            assert!(footer.bottom() <= card.bottom() - px(14.) + px(1.), "{case}");
+            assert_eq!(footer.size.height, px(30.), "{case}");
+            match output_h {
+                Some(full) => assert_eq!(output.size.height, px(full), "{case}"),
+                None => assert!(output.size.height < AI_PREVIEW_MAX_H, "{case}"),
+            }
+        }
     }
 }
